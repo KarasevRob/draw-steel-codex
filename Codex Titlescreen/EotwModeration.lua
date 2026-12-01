@@ -95,7 +95,8 @@ local function Overlay(root, args)
         styles = { Styles.Default },
 
         captureEscape = true,
-        escapePriority = EscapePriority.EXIT_MODAL_DIALOG,
+        --args.escapePriority: a window opened on top of another passes a higher one, so Esc closes it first.
+        escapePriority = args.escapePriority or EscapePriority.EXIT_MODAL_DIALOG,
         escape = function(element)
             args.escape(element)
         end,
@@ -866,10 +867,207 @@ local ACHIEVEMENT_COUNTERS = {
     { id = "ritesAided", text = "Rites helped" },
 }
 
+--Codex user ids are 28 letters, digits, - or _; display names are usually shorter.
+local MIN_USERID_LENGTH = 20
+
+--Badge styles an admin-made achievement may use. Keep in step with TAG_STYLES
+--in the town server (player-tags.ts), which refuses any other.
+local TAG_STYLE_OPTIONS = {
+    { id = "bronze", text = "Bronze" },
+    { id = "silver", text = "Silver" },
+    { id = "gold", text = "Gold" },
+    { id = "ember", text = "Ember" },
+    { id = "slate", text = "Slate" },
+    { id = "teal", text = "Teal" },
+    { id = "violet", text = "Violet" },
+    { id = "copper", text = "Copper" },
+    { id = "special", text = "Special (deep purple, one-of-a-kind titles)" },
+}
+
+--Admin: make a new achievement, or change one made here, without a server
+--deploy. The town server keeps it, and it can only be granted by hand.
+--existing: the achievement to change, or nil to make a new one.
+--onSaved: called once the town has saved it and this client has the new list.
+---@param root Panel
+---@param existing EotwPlayerTagDef|nil
+---@param onSaved fun()|nil
+local function ShowTagEditor(root, existing, onSaved)
+    local nameText = ""
+    local descriptionText = ""
+    local style = "violet"
+    --new ones start hidden: an admin-only tag can't be earned, so it shouldn't show as a goal.
+    local hidden = true
+    if existing ~= nil then
+        nameText = existing.name or ""
+        descriptionText = existing.description or ""
+        style = existing.style or style
+        hidden = existing.hidden == true
+    end
+    local busy = false
+    ---@type Panel|nil
+    local statusLabel = nil
+    ---@type Panel|nil
+    local nameInput = nil
+    ---@type Panel|nil
+    local descriptionInput = nil
+
+    local function SetStatus(text, isError)
+        if statusLabel ~= nil and statusLabel.valid then
+            statusLabel.text = text or ""
+            statusLabel.selfStyle.color = cond(isError, "#ff8888", Styles.textColor)
+        end
+    end
+
+    local dlg
+    local function Close()
+        if dlg ~= nil and dlg.valid then
+            dlg:DestroySelf()
+        end
+    end
+
+    local function Save()
+        if busy then
+            return
+        end
+        if nameInput ~= nil and nameInput.valid then
+            nameText = nameInput.text or ""
+        end
+        if descriptionInput ~= nil and descriptionInput.valid then
+            descriptionText = descriptionInput.text or ""
+        end
+        if string.trim(nameText) == "" then
+            SetStatus("Give it a name.", true)
+            return
+        end
+        local request = { name = string.trim(nameText), description = descriptionText, style = style, hidden = hidden }
+        if existing ~= nil then
+            request.id = existing.id
+        end
+        busy = true
+        SetStatus("Saving...")
+        EncounterOfTheWeek.CityRequest("admin-put-tag", request, function(ok, result)
+            busy = false
+            if not ok then
+                if string.find(tostring(result), "Unknown action", 1, true) ~= nil then
+                    SetStatus("This town server can't make achievements yet: it needs one deploy with that feature first.", true)
+                else
+                    SetStatus("Could not save it: " .. tostring(result), true)
+                end
+                return
+            end
+            if type(result) == "table" and type(result.defs) == "table" then
+                EotwPlayerTags.SetDefs(result.defs)
+            end
+            local savedId = type(result) == "table" and type(result.tag) == "table" and result.tag.id or "?"
+            printf("EotW achievements: saved admin-made achievement %s", tostring(savedId))
+            Close()
+            if onSaved ~= nil then
+                onSaved()
+            end
+        end)
+    end
+
+    dlg = Overlay(root, {
+        title = cond(existing ~= nil, "Edit Achievement", "New Achievement"),
+        width = 700,
+        --opens over the Achievements window; without this, Esc could close that one instead.
+        escapePriority = EscapePriority.DMHUB_POPUP,
+        escape = Close,
+        children = {
+            Text("Saved to the town at once, no deploy needed. Only admins can grant it: look a player up and press Grant. Its id comes from the name and can't be changed later.", 15, "#b8ad96"),
+            Text("Name (the words on the badge, up to 40 characters):", 16, nil, { tmargin = 8 }),
+            gui.Input{
+                width = "100%",
+                height = 36,
+                fontSize = 17,
+                characterLimit = 40,
+                text = nameText,
+                placeholderText = "Bard of Blackbottom",
+                create = function(element)
+                    nameInput = element
+                end,
+            },
+            Text("Description (how it was earned, up to 200 characters):", 16, nil, { tmargin = 8 }),
+            gui.Input{
+                width = "100%",
+                height = 80,
+                fontSize = 17,
+                multiline = true,
+                textAlignment = "topleft",
+                characterLimit = 200,
+                text = descriptionText,
+                placeholderText = "Shares the joys of Blackbottom's battles with the world.",
+                create = function(element)
+                    descriptionInput = element
+                end,
+            },
+            Text("Badge style:", 16, nil, { tmargin = 8 }),
+            gui.Dropdown{
+                width = 420,
+                height = 36,
+                fontSize = 18,
+                vmargin = 4,
+                --Without the theme styles, the dropdown's open list draws as plain text on the titlescreen.
+                styles = ThemeEngine.GetStyles(),
+                options = TAG_STYLE_OPTIONS,
+                idChosen = style,
+                change = function(element)
+                    ---@cast element Dropdown
+                    style = tostring(element.idChosen)
+                end,
+            },
+            gui.Check{
+                value = hidden,
+                text = "Hidden from players until they have it",
+                fontSize = 16,
+                halign = "left",
+                vmargin = 8,
+                change = function(element)
+                    hidden = element.value == true
+                end,
+            },
+            gui.Label{
+                text = "",
+                fontSize = 16,
+                color = Styles.textColor,
+                width = "100%",
+                height = "auto",
+                minHeight = 22,
+                textWrap = true,
+                textAlignment = "center",
+                vmargin = 4,
+                create = function(element)
+                    statusLabel = element
+                end,
+            },
+        },
+        buttons = {
+            gui.Button{
+                text = "Save",
+                fontSize = 20,
+                width = 160,
+                height = 44,
+                hmargin = 8,
+                click = Save,
+            },
+            gui.Button{
+                text = "Cancel",
+                fontSize = 20,
+                width = 160,
+                height = 44,
+                hmargin = 8,
+                click = Close,
+            },
+        },
+    })
+    root:AddChild(dlg)
+end
+
 --Admin: one player's achievements, each with Grant or Take Away. Most are
 --earned automatically; Grant also gives the ones only admins can hand out.
 --Take Away is permanent: the player never earns that one again.
---args: userid (nil shows a box to enter one), name.
+--New Achievement makes an admin-only one (or Edit changes one) without a server deploy.
+--args: userid (nil shows a box to search by name or id), name.
 function EotwModeration.ShowAchievementsDialog(args)
     local root = Root()
     if root == nil or not dmhub.isAdminAccount then
@@ -924,7 +1122,8 @@ function EotwModeration.ShowAchievementsDialog(args)
                 text = def.description or "",
                 fontSize = 14,
                 color = "#c9bfa9",
-                width = "100%-500",
+                --Admin-made rows also have the Edit button (90 wide + 8 margin), so the description gets 98 less.
+                width = cond(def.custom == true, "100%-598", "100%-500"),
                 height = "auto",
                 valign = "center",
                 textWrap = true,
@@ -939,6 +1138,22 @@ function EotwModeration.ShowAchievementsDialog(args)
                 height = "auto",
                 valign = "center",
                 textAlignment = "right",
+            },
+            --Only admin-made achievements can be changed here; built-in ones live in EotwPlayerTagDefs.lua.
+            gui.Button{
+                classes = { cond(def.custom ~= true, "collapsed", nil) },
+                text = "Edit",
+                fontSize = 15,
+                width = 90,
+                height = 32,
+                lmargin = 8,
+                valign = "center",
+                click = function()
+                    if busy then
+                        return
+                    end
+                    ShowTagEditor(root, def, Load)
+                end,
             },
             gui.Button{
                 text = cond(active, "Take Away", "Grant"),
@@ -1005,12 +1220,106 @@ function EotwModeration.ShowAchievementsDialog(args)
             for _, counter in ipairs(ACHIEVEMENT_COUNTERS) do
                 counts[#counts + 1] = string.format("%s %d", counter.text, tonumber((result.counters or {})[counter.id]) or 0)
             end
+            local who = Plain(userid)
+            if name ~= nil and name ~= "" then
+                who = Plain(name) .. "  (" .. who .. ")"
+            end
             local rows = {
-                Text("Account: " .. Plain(userid), 15, "#b8ad96"),
+                Text("Account: " .. who, 15, "#b8ad96"),
                 Text(table.concat(counts, "  -  "), 15, "#b8ad96"),
             }
             for _, def in ipairs(EotwPlayerTags.Defs()) do
                 rows[#rows + 1] = Row(def, byId[def.id])
+            end
+            listPanel.children = rows
+            SetStatus("")
+        end)
+    end
+
+    --Show one account's achievements and put its user id in the search box.
+    local function Pick(pickedId, pickedName)
+        userid = pickedId
+        name = pickedName
+        if idInput ~= nil and idInput.valid then
+            idInput.text = pickedId
+        end
+        Load()
+    end
+
+    --Search box text: a display name (or part of one) or a user id. The town
+    --knows the name each player last entered town with. Matches are listed
+    --to choose from; an older town server without the search treats the
+    --text as a user id.
+    local function Search(query)
+        if query == "" then
+            SetStatus("Enter the player's name or user id.", true)
+            return
+        end
+        if #query < 2 then
+            SetStatus("Type at least 2 characters.", true)
+            return
+        end
+        busy = true
+        SetStatus("Searching...")
+        EncounterOfTheWeek.CityRequest("find-users", { query = query }, function(ok, result)
+            busy = false
+            if listPanel == nil or not listPanel.valid then
+                return
+            end
+            if not ok then
+                if string.find(tostring(result), "Unknown action", 1, true) ~= nil then
+                    Pick(query, nil)
+                else
+                    SetStatus("Could not search: " .. tostring(result), true)
+                end
+                return
+            end
+            local users = type(result) == "table" and result.users or {}
+            local rows = {}
+            if #users == 0 then
+                --No name matched. Text shaped like a user id may be an account the town has no name for yet.
+                if string.find(query, "^[%w_%-]+$") == nil or #query < MIN_USERID_LENGTH then
+                    listPanel.children = {}
+                    SetStatus("No player by that name has entered town since names started being recorded.", true)
+                    return
+                end
+                rows[1] = Text("No player has that name. Look it up as a user id:", 15, "#b8ad96")
+                users = { { userid = query } }
+            else
+                rows[1] = Text("Players who match. Pick one to see their achievements:", 15, "#b8ad96")
+            end
+            for _, user in ipairs(users) do
+                local seen = ""
+                if tonumber(user.seen) ~= nil then
+                    seen = "  -  last in town " .. tostring(os.date("%b %d, %Y", math.floor(tonumber(user.seen) / 1000)))
+                end
+                local label = Plain(user.userid)
+                if user.name ~= nil then
+                    label = string.format("%s  <color=#b8ad96><size=80%%>%s%s</size></color>", Plain(user.name), label, seen)
+                end
+                rows[#rows + 1] = gui.Panel{
+                    width = "100%",
+                    height = "auto",
+                    flow = "horizontal",
+                    vmargin = 2,
+                    Text(label, 16, nil, { width = "100%-140", valign = "center" }),
+                    gui.Button{
+                        text = "Look Up",
+                        fontSize = 15,
+                        width = 130,
+                        height = 32,
+                        valign = "center",
+                        click = function()
+                            if busy then
+                                return
+                            end
+                            Pick(user.userid, user.name)
+                        end,
+                    },
+                }
+            end
+            if result.more == true then
+                rows[#rows + 1] = Text("More players match; type more of the name.", 14, "#b8ad96")
             end
             listPanel.children = rows
             SetStatus("")
@@ -1039,13 +1348,13 @@ function EotwModeration.ShowAchievementsDialog(args)
                     width = "100%-260",
                     height = 36,
                     fontSize = 17,
-                    placeholderText = "Player's user id (right-click their chat line > Copy User Id)",
+                    placeholderText = "Player's name or user id",
                     create = function(element)
                         idInput = element
                     end,
                 },
                 gui.Button{
-                    text = "Look Up",
+                    text = "Search",
                     fontSize = 17,
                     width = 120,
                     height = 36,
@@ -1054,8 +1363,7 @@ function EotwModeration.ShowAchievementsDialog(args)
                         if busy or idInput == nil or not idInput.valid then
                             return
                         end
-                        userid = string.trim(idInput.text or "")
-                        Load()
+                        Search(string.trim(idInput.text or ""))
                     end,
                 },
                 --your own account, for testing grants on yourself.
@@ -1069,11 +1377,7 @@ function EotwModeration.ShowAchievementsDialog(args)
                         if busy then
                             return
                         end
-                        userid = dmhub.loginUserid
-                        if idInput ~= nil and idInput.valid then
-                            idInput.text = userid
-                        end
-                        Load()
+                        Pick(dmhub.loginUserid, nil)
                     end,
                 },
             },
@@ -1106,6 +1410,25 @@ function EotwModeration.ShowAchievementsDialog(args)
             },
         },
         buttons = {
+            gui.Button{
+                text = "New Achievement",
+                fontSize = 20,
+                width = 240,
+                height = 44,
+                hmargin = 8,
+                click = function()
+                    if busy then
+                        return
+                    end
+                    ShowTagEditor(root, nil, function()
+                        if userid ~= nil and userid ~= "" then
+                            Load()
+                        else
+                            SetStatus("Saved. Look up a player to grant it.")
+                        end
+                    end)
+                end,
+            },
             gui.Button{
                 text = "Close",
                 fontSize = 20,

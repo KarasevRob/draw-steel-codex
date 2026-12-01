@@ -542,7 +542,7 @@ creature.movementTypeInfo = {
         name = "Teleport",
         tense = "Teleports",
         verb = "Teleporting",
-		icon = "panels/character-sheet/burrow.png",
+		icon = "game-icons/teleport.png",
     },
 }
 
@@ -7975,8 +7975,9 @@ function creature:DistanceToTeleportOrigin(other)
 end
 
 --- A teleport that is the creature's own movement: a Ctrl-drag by a player or a directorless
---- game's player host of a creature that can teleport (the engine sets path.teleportAsMovement;
---- never for the Director's), or a relocate flagged "Teleport Counts as Movement".
+--- game's player host of a creature that can teleport, or anyone's drag of a creature in the
+--- Teleport movement mode (the engine sets path.teleportAsMovement; never for the Director's
+--- Ctrl-drag), or a relocate flagged "Teleport Counts as Movement".
 --- @param path LuaPath
 --- @return boolean
 function creature:IsTeleportMove(path)
@@ -9284,12 +9285,23 @@ function creature:ActiveOngoingEffects(excludeTemporary)
 		end
 	end
 	local items = self:try_get('ongoingEffects', {})
+	--an effect with no definition on this client is kept in the data (see creature.KeepsUnknownEffects)
+	--but hidden here, since callers read its definition. Not while the table is still empty (loading).
+	local effectsTable = nil
+	if #items > 0 then
+		effectsTable = GetTableCached("characterOngoingEffects")
+		if next(effectsTable) == nil then
+			effectsTable = nil
+		end
+	end
 	for i,cond in ipairs(items) do
 		if cond.typeName ~= "CharacterOngoingEffectInstance" then
 			local tok = dmhub.LookupToken(self)
 			--no token when these properties are not bound to any token (e.g. a detached copy).
 			local charid = tok ~= nil and tok.charid or "(no token)"
 			dmhub.CloudError(string.format("Invalid ongoing effect: %s -> %s", charid, json(cond)))
+		elseif effectsTable ~= nil and effectsTable[cond.ongoingEffectid] == nil then
+			--skip: definition not loaded on this client
 		else
 			if not cond:Expired() then
 				result[#result+1] = cond
@@ -12527,11 +12539,24 @@ end
 --whole queue, which can erase an event another player just added.
 local g_triggeredEventsVersionKey = "version"
 
+--Relay events this client already ran (key -> dmhub.Time()). A copy of the queue
+--from before our delete can bring an event back; it must not fire a second time.
+--Kept outside the creature because a fresh copy of the token loses _tmp_ fields.
+local g_handledRelayEvents = {}
+--Longer than the 30 seconds a relay record lives, so a returning copy is still caught.
+local g_handledRelayEventsKeepSeconds = 120
+
 function creature:PumpTriggeredEvents()
     local token = dmhub.LookupToken(self)
     local events = self:try_get("triggeredEvents")
     if token == nil or events == nil or self:try_get("_tmp_pumpingTriggeredEvents", false) then return end
     self._tmp_pumpingTriggeredEvents = true
+    local now = dmhub.Time()
+    for key,handledAt in pairs(g_handledRelayEvents) do
+        if now - handledAt > g_handledRelayEventsKeepSeconds then
+            g_handledRelayEvents[key] = nil
+        end
+    end
     --The events we handled, by key.
     local consumed = {}
     for key,event in pairs(events) do
@@ -12550,9 +12575,24 @@ function creature:PumpTriggeredEvents()
                 if mine then
                     print("TRIGGERRELAY:: DROP expired on", token.name, token.charid, DescribeRelayEvent(event))
                 end
+            elseif mine and type(key) == "string" and g_handledRelayEvents[key] ~= nil then
+                --Already evaluated: delete it again, never fire it twice.
+                consumed[key] = {event = event, result = true, replay = true}
+                print("TRIGGERRELAY:: DROP replay on", token.name, token.charid, DescribeRelayEvent(event))
             elseif mine then
+                --Only random string keys are unique. Older clients numbered their
+                --events, and those numbers repeat, so they are not remembered.
+                if type(key) == "string" then
+                    g_handledRelayEvents[key] = now
+                end
                 consumed[key] = {event = event, result = true}
                 print("TRIGGERRELAY:: RECV on", token.name, token.charid, DescribeRelayEvent(event))
+                --Temporary: the dice a relayed power roll arrives with.
+                --Remove once the natural 19-20 bug is confirmed.
+                if event.eventName == "rollpower" and type(event.info) == "table" then
+                    print("TRIGGERRELAY:: ROLLPOWER key=" .. tostring(key), "natural=" .. tostring(event.info.naturalroll),
+                        "high=" .. tostring(event.info.highroll), "low=" .. tostring(event.info.lowroll))
+                end
                 local ok, err = pcall(function()
                     local info = DeserializeEventValue(event.info or {})
                     info.remote = true
@@ -12581,7 +12621,7 @@ function creature:PumpTriggeredEvents()
                 for _,entry in pairs(consumed) do
                     local event, result = entry.event, entry.result
                     local info = type(event) == "table" and event.info
-                    if type(info) == "table" and type(info.aiReactionDispatchId) == "string" then
+                    if not entry.replay and type(info) == "table" and type(info.aiReactionDispatchId) == "string" then
                         if result == true then
                             self:CompletePendingAIActivityReaction(info.aiActivityId, info.aiReactionDispatchId)
                         else
@@ -15659,6 +15699,17 @@ function creature:RepairInventorySlots()
 	printf("Repair: repaired %d/%d slots", ncorrections, nslots)
 end
 
+--- True when this client must leave alone an ongoing effect whose definition it cannot find:
+--- the creature has a token this client may not control. Such an effect is real (a hero module
+--- or game effect this client failed to load); only a client that controls the creature may
+--- decide to remove it. ActiveOngoingEffects hides it meanwhile. (playtest 2026-11-28 N6)
+--- @param c creature
+--- @return boolean
+function creature.KeepsUnknownEffects(c)
+	local tok = dmhub.LookupToken(c)
+	return tok ~= nil and not tok.canControl
+end
+
 function creature:ValidateAndRepair(localOnly)
 	if not self:IsValid() then
 		printf("Creature validation: Creature is invalid")
@@ -15704,7 +15755,7 @@ function creature:IsValid()
 		if getmetatable(ongoingEffectInstance) == nil or ongoingEffectInstance.typeName ~= "CharacterOngoingEffectInstance" then
 			return false
 		end
-		if ongoingEffectsTable[ongoingEffectInstance.ongoingEffectid] == nil then
+		if ongoingEffectsTable[ongoingEffectInstance.ongoingEffectid] == nil and not creature.KeepsUnknownEffects(self) then
 			return false
 		end
 	end
@@ -15771,9 +15822,19 @@ end
 function creature:Repair(localOnly)
 	local tok = nil
 	local charid = "none"
+	--effects with no definition here are kept on a creature we may not control (see KeepsUnknownEffects).
+	local keepUnknownEffects = creature.KeepsUnknownEffects(self)
 	if not localOnly then
 		tok = dmhub.LookupToken(self)
-		if tok ~= nil then
+		if tok ~= nil and not tok.canControl then
+			--Only a client that may control the creature uploads a repair. A spectator whose copy
+			--lacked a hero module's effects once uploaded the removal of a hero's dragon form this
+			--way (playtest 2026-11-28 N6). Everyone else fixes their own copy.
+			printf("Creature validation: %s is not ours to control; repairing our copy only (user %s)", tok.charid, tostring(dmhub.userid))
+			charid = tok.charid
+			tok = nil
+			localOnly = true
+		elseif tok ~= nil then
 			charid = tok.charid
 			printf("Creature validation: repairing creature %s", tok.charid)
 			tok:BeginChanges()
@@ -15835,12 +15896,23 @@ function creature:Repair(localOnly)
 		if getmetatable(ongoingEffectInstance) == nil or ongoingEffectInstance.typeName ~= "CharacterOngoingEffectInstance" then
 			deleteList[#deleteList+1] = i
 		elseif ongoingEffectsTable[ongoingEffectInstance.ongoingEffectid] == nil then
-			deleteList[#deleteList+1] = i
+			if keepUnknownEffects then
+				printf("Creature validation: keeping ongoing effect %s on character %s; no definition in this client's table (table has %d effects; user %s)",
+					tostring(ongoingEffectInstance.ongoingEffectid), charid, table.count_elements(ongoingEffectsTable), tostring(dmhub.userid))
+			else
+				deleteList[#deleteList+1] = i
+			end
 		end
 	end
 
 	for i=#deleteList,1,-1 do
-		printf("Creature validation: removing invalid ongoing effect from character %s", charid)
+		--name the effect and why: an effect whose definition is merely missing on this client
+		--(a module or custom effect not loaded yet) is a real effect, and this removes it.
+		local inst = self.ongoingEffects[deleteList[i]]
+		local effectid = type(inst) == "table" and rawget(inst, "ongoingEffectid") or nil
+		local reason = (getmetatable(inst) == nil or inst.typeName ~= "CharacterOngoingEffectInstance") and "not an effect instance" or "no definition in this client's table"
+		printf("Creature validation: removing ongoing effect %s from character %s (%s; table has %d effects; uploading %s; user %s)",
+			tostring(effectid), charid, reason, table.count_elements(ongoingEffectsTable), tostring(not localOnly), tostring(dmhub.userid))
 		table.remove(self.ongoingEffects, deleteList[i])
 	end
 

@@ -172,6 +172,8 @@ text("history.draw_steel.rolled", [[ (rolled {rolled})]])
 text("history.caption.winded", [[Winded]])
 text("history.caption.dying", [[Dying]])
 text("history.caption.killed", [[Killed]])
+--An object reduced to 0 Stamina.
+text("history.caption.destroyed", [[Destroyed]])
 text("history.caption.squad_destroyed", [[Squad destroyed]])
 text("history.caption.minions_killed", [[{killed} of {total} killed]])
 --Forced movement. {kind} is the move, capitalised: Push, Pull, Slide, Vertical push, ...
@@ -264,6 +266,7 @@ text("history.line.level_up", [[{name} reached Level {level}]])
 --The start of a combat, before who goes first.
 text("history.line.draw_steel", [[<b>Draw Steel!</b>]])
 text("history.line.killed", [[{name} was killed]])
+text("history.line.destroyed", [[{name} was destroyed]])
 --{state} is "winded" or "dying", as the game stores it.
 text("history.line.threshold", [[{name} is {state}]])
 text("history.line.minions", [[<b>{squad}</b> {killed} of {total} minions killed]])
@@ -402,6 +405,7 @@ text("history.story.renewed", [[{name} was renewed]])
 text("history.story.gained_effect", [[gained {name}{duration}]])
 text("history.story.is", [[is {conditions}]])
 text("history.story.killed", [[was killed]])
+text("history.story.destroyed", [[was destroyed]])
 text("history.story.resisted_being", [[resisted being {conditions}]])
 text("history.story.resisted_effect", [[resisted {effect}]])
 text("history.story.resisted", [[resisted]])
@@ -440,6 +444,8 @@ text("history.story.trigger_hit_typed", [[{ability} then hit {name} for {amount}
 text("history.story.trigger_hit", [[{ability} then hit {name} for {amount} damage.]])
 --{words} is what happened to {name}, as above.
 text("history.story.trigger_did", [[{ability}: {name}{words}]])
+--A strike made inside the action that did nothing to its target (immunity took it all).
+text("history.story.nested_no_damage", [[{ability} hit {name} for no damage.]])
 --What a Hero said in a negotiation.
 text("history.story.argument_said", [["{text}"]])
 --At the end of an encounter: what ended on each creature. {names} lists them.
@@ -495,6 +501,9 @@ text("history.numbers.for_this_target", [[{label} for this target]])
 text("history.numbers.damage_word", [[Damage]])
 text("history.numbers.immunity", [[{type} immunity {amount}]])
 text("history.numbers.weakness", [[{type} weakness {amount}]])
+--The same before Monster Info has shown this player the monster's value.
+text("history.numbers.immunity_unrated", [[{type} immunity]])
+text("history.numbers.weakness_unrated", [[{type} weakness]])
 --A kit's damage bonus.
 text("history.numbers.kit", [[{name} kit]])
 --Surges spent on damage, and the characteristic each adds.
@@ -689,6 +698,8 @@ text("history.why.potency.not_resisted", [[{potency}: {names} could not resist.]
 text("history.why.trigger_word_lead", [[Trigger]])
 text("history.why.trigger_word", [[trigger]])
 text("history.why.triggered_by", [[Triggered by this action: {effect}]])
+--the same, under the heading of a roll made inside the action (a forced or granted strike).
+text("history.why.triggered_by_strike", [[Triggered by this strike: {effect}]])
 --When nothing changed the result.
 text("history.why.nothing_changed", [[Nothing changed the roll or the damage.]])
 
