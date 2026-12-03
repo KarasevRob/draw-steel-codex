@@ -156,7 +156,7 @@ local function Arrive(script, section, ordinal, queue, live)
         if count > 0 then
             --a copy, so the island's own record (and its "Save and Remove"
             --tags) is never touched; the zone replaces any saved positions.
-            local copy = DeepCopy(group)
+            local copy = EncounterOfTheWeekGame.HiddenNotInvisible(DeepCopy(group))
             copy.placementid = nil
             local anchor = (group.spawnlocs or {})[1] or dmhub.cameraPosition
             if #zoneLocs > 0 then
@@ -233,6 +233,18 @@ local function Shout(section, charids)
             end,
         }
     end)
+end
+
+--The script's "When: reinforcements arrive" narration (EncounterCombatNarration.lua).
+--- @param name string|nil
+local function NarrateArrival(name)
+    local narration = rawget(_G, "EncounterCombatNarration")
+    if narration ~= nil then
+        local ok, err = pcall(narration.OnReinforcements, name)
+        if not ok then
+            printf("EotW reinforcements: arrival narration failed: %s", tostring(err))
+        end
+    end
 end
 
 --The arrivals due at the start of `round` that have not come yet.
@@ -317,7 +329,7 @@ local function ArriveWave(live, wave, queue)
         if group.wave == wave.id and Encounter.AdjustedGroupCount(group, numHeroes) > 0 then
             --a copy, so the live encounter's group is never touched, and
             --without the placement id: these are not the builder's staging.
-            local copy = DeepCopy(group)
+            local copy = EncounterOfTheWeekGame.HiddenNotInvisible(DeepCopy(group))
             copy.placementid = nil
             local groupid, charids, mounts = Encounter.SpawnGroupForReal(copy, numHeroes, WaveAnchor(live, group))
             for _, charid in ipairs(charids) do
@@ -385,6 +397,9 @@ local function WaveTick(queue, live, round)
             spawned = {}
         else
             printf("EotW reinforcements: round %d, wave '%s' (%s): %d monsters", round, tostring(wave.name), Encounter.WaveRoundText(wave), #spawned)
+            if #spawned > 0 then
+                NarrateArrival(wave.name)
+            end
         end
         results[#results + 1] = { wave = wave, spawned = spawned }
     end
@@ -474,6 +489,9 @@ function EncounterReinforcements.HostTick(queue, live, force)
         else
             printf("EotW reinforcements: round %d, '%s' (arrival %d, island %s): %d monsters", round, d.section.name, d.ordinal, tostring(index), #spawned)
             Shout(d.section, spawned)
+            if #spawned > 0 then
+                NarrateArrival(d.section.name)
+            end
         end
         results[#results + 1] = { key = d.key, spawned = spawned, island = index }
     end

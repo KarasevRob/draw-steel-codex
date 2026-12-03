@@ -838,6 +838,51 @@ function creature:IsHidden()
     return self:HasCondition(g_conditionHiddenId) ~= false
 end
 
+--The Panic status emoji (the one Instantaneous Excavation shows): the startled look a
+--creature gives when it walks into something it couldn't see.
+local g_emojiAlert = "f87c3226-ad2f-425d-98d8-44e84a734cda"
+local g_alertSeconds = 2.5
+
+--- Called by the engine on the mover's client when this creature's own move is cut short
+--- in front of a creature that client can't see (Hidden Creatures are Invisible): the drag
+--- planned straight through it, so the move stops on the square before. Plays the alert
+--- emote once the token has stopped. Stopping adjacent to a hero reveals the hidden
+--- creature anyway (CannotStayHidden).
+--- @param hiddenToken CharacterToken
+function creature:OnStoppedByHiddenCreature(hiddenToken)
+    local token = dmhub.LookupToken(self)
+    if token == nil then
+        return
+    end
+    local charid = token.charid
+
+    dmhub.Coroutine(function()
+        --give the move a frame to start, then wait for the token to arrive.
+        coroutine.yield(0.05)
+        local tok = dmhub.GetTokenById(charid)
+        while tok ~= nil and tok.valid and tok.isMoving do
+            coroutine.yield(0.05)
+            tok = dmhub.GetTokenById(charid)
+        end
+        if mod.unloaded or tok == nil or not tok.valid then
+            return
+        end
+
+        tok.properties:Emote(g_emojiAlert, {start = true, ttl = g_alertSeconds})
+
+        --a looping emote only drops its expired ttl on a later refresh, so end it on time.
+        dmhub.Schedule(g_alertSeconds, function()
+            if mod.unloaded then
+                return
+            end
+            local t = dmhub.GetTokenById(charid)
+            if t ~= nil and t.valid and t.properties ~= nil then
+                t.properties:Emote(g_emojiAlert, {start = false})
+            end
+        end)
+    end)
+end
+
 --- Gives this creature the Hidden condition, as the Hide maneuver does. Encounter
 --- spawns use it for monsters banked as starting the encounter hidden. Call it on a
 --- fresh token before its upload, or inside token:ModifyProperties.
@@ -1495,6 +1540,14 @@ function creature:RefreshSquadInfo(token)
         local needInvalidate = self._tmp_minionSquad.hasCaptain ~= newHasCaptain
 
         self._tmp_minionSquad.hasCaptain = newHasCaptain
+        --Logs when this client's per-minion Stamina for the squad is set or changes.
+        if self._tmp_minionSquad.health_single ~= health_single then
+            print(string.format("MINIONSQUAD:: %s healthSingle %s -> %s (%s, summoner=%s)",
+                tostring(squad), tostring(self._tmp_minionSquad.health_single), tostring(health_single),
+                tostring(token ~= nil and token.valid and token.charid or nil),
+                tostring(token ~= nil and token.valid and token.summonerid or nil)))
+        end
+
         self._tmp_minionSquad.liveMinions = liveMinions
         self._tmp_minionSquad.activeMinions = activeMinions
         self._tmp_minionSquad.health_single = health_single
@@ -3470,8 +3523,15 @@ creature.RegisterSymbol {
     }
 }
 
+--- The Recovery Value before "recoveryvalue" modifiers: a third of maximum Stamina.
+--- Use this wherever the base value is needed instead of repeating the calculation.
+--- @return number
+function creature:BaseRecoveryValue()
+    return math.floor(self:MaxHitpoints() / 3)
+end
+
 function creature:RecoveryAmount()
-    local baseValue = math.floor(self:MaxHitpoints() / 3)
+    local baseValue = self:BaseRecoveryValue()
     return self:CalculateAttribute("recoveryvalue", baseValue)
 end
 
@@ -4609,33 +4669,9 @@ creature.RegisterSymbol {
 
 creature.RegisterSymbol {
     symbol = "indifficultterrain",
+    --- @param c creature
     lookup = function(c)
-        -- Flying or burrowing creatures are not affected by difficult terrain.
-        local moveType = c:CurrentMoveType()
-        if moveType == "fly" or moveType == "burrow" then
-            return false
-        end
-
-        -- Creatures that ignore difficult terrain are not affected.
-        if c:IgnoreDifficultTerrain() then
-            return false
-        end
-
-        local token = dmhub.LookupToken(c)
-        if token == nil or not token.valid then
-            return false
-        end
-
-        -- Check all occupied tiles for difficult terrain (tile rules + auras). Passing
-        -- the token skips terrain it ignores by keyword (e.g. Can't Take Hold vs Magic).
-        local locs = token.locsOccupying
-        for _, loc in ipairs(locs) do
-            if dmhub.IsLocDifficultTerrain(loc, token) then
-                return true
-            end
-        end
-
-        return false
+        return c:InDifficultTerrain()
     end,
     help = {
         name = "In Difficult Terrain",
@@ -6902,6 +6938,21 @@ end
 --the minion's token is still valid.
 local g_baseMinionDeath = creature.MinionDeath
 function creature:MinionDeath()
+    --Logs the numbers this client used to decide the minion died.
+    pcall(function()
+        local squad = self:try_get("_tmp_minionSquad")
+        local tok = dmhub.LookupToken(self)
+        local summonerid = tok ~= nil and tok.summonerid or nil
+        local summonerFound = summonerid ~= nil and dmhub.GetCharacterById(summonerid) ~= nil
+        print(string.format("MINIONDEATH:: %s squad=%s healthSingle=%s singleNow=%s damage=%s live=%s summoner=%s found=%s",
+            tostring(tok ~= nil and tok.charid or nil),
+            tostring(squad ~= nil and squad.name or nil),
+            tostring(squad ~= nil and squad.health_single or nil),
+            tostring(self:SingleMinionMaxStamina()),
+            tostring(squad ~= nil and squad.damage_taken or nil),
+            tostring(squad ~= nil and squad.liveMinions or nil),
+            tostring(summonerid), tostring(summonerFound)))
+    end)
     NoteSquadMinionDeathConfirmed(self)
     g_baseMinionDeath(self)
 end
@@ -7704,7 +7755,7 @@ function creature:LogRecoveryBonuses()
     if token == nil then
         return
     end
-    local mods = self:DescribeModifications("recoveryvalue", math.floor(self:MaxHitpoints() / 3))
+    local mods = self:DescribeModifications("recoveryvalue", self:BaseRecoveryValue())
     for _, entry in ipairs(mods) do
         local bonus = (entry.current or 0) - (entry.previous or 0)
         if bonus > 0 and entry.modifier.source == "Aura" then
@@ -7917,6 +7968,142 @@ function creature:CanShareSpaceWith(otherToken)
     end
     return SharesSpaceByTrait(self, ourToken, otherToken) or SharesSpaceByTrait(otherToken.properties, otherToken, ourToken)
 end
+
+--Cannot shift: shared by the token's red boot, the trigger prompt warning, the
+--shift prompt and the movement tooltip, so they always agree. Display only.
+
+--- True if the creature is in difficult terrain that affects it. A flying creature
+--- is above ground terrain but can still be inside a difficult-terrain cloud (Swamp
+--- Gas); burrowing creatures and creatures that ignore difficult terrain are not affected.
+--- @return boolean
+function creature:InDifficultTerrain()
+    local moveType = self:CurrentMoveType()
+    if moveType == "burrow" then
+        return false
+    end
+
+    if self:IgnoreDifficultTerrain() then
+        return false
+    end
+
+    local token = dmhub.LookupToken(self)
+    if token == nil or not token.valid then
+        return false
+    end
+
+    if moveType == "fly" then
+        return self:InDifficultTerrainAura(token)
+    end
+
+    --Any occupied tile counts (tile rules and auras). Passing the token skips
+    --terrain it ignores by keyword (e.g. Can't Take Hold vs Magic).
+    for _, loc in ipairs(token.locsOccupying) do
+        if dmhub.IsLocDifficultTerrain(loc, token) then
+            return true
+        end
+    end
+
+    return false
+end
+
+--- True if an aura that makes difficult terrain (a gas cloud) reaches this creature
+--- where it is now. Unlike dmhub.IsLocDifficultTerrain this respects altitude: the
+--- engine only lists auras whose height reaches the creature.
+--- @param token CharacterToken this creature's token
+--- @return boolean
+function creature:InDifficultTerrainAura(token)
+    --Terrain keywords this creature ignores, e.g. Magic for a Human's Can't Take Hold.
+    local ignoredKeywords = self:DifficultTerrainIgnoreKeywords() or {}
+    for _, aura in ipairs(self:GetAurasAffecting(token) or {}) do
+        local instance = aura.auraInstance
+        if instance:GetDifficultTerrain() then
+            local ignored = false
+            for keyword in pairs(instance:GetDifficultTerrainKeywords() or {}) do
+                if ignoredKeywords[keyword] then
+                    ignored = true
+                end
+            end
+            if not ignored then
+                return true
+            end
+        end
+    end
+    return false
+end
+
+--- True if difficult terrain is what stops this creature from shifting right now.
+--- False when "Shift Disabled" (e.g. Slowed) already stops it, so callers that
+--- report that separately do not report it twice.
+--- @return boolean
+function creature:CannotShiftBecauseOfDifficultTerrain()
+    if (self:CalculateNamedCustomAttribute("Shift Disabled") or 0) > 0 then
+        return false
+    end
+    if self:CanNavigateDifficultTerrain{shifting = true} then
+        return false
+    end
+    return self:InDifficultTerrain()
+end
+
+local DIFFICULT_TERRAIN_REASON = "Difficult Terrain"
+
+--- Why this creature can't shift right now, as a short phrase for the player,
+--- or nil if it can. "Shift Disabled" names its source (e.g. "Slowed"), the way
+--- the movement tooltip does; otherwise "Difficult Terrain".
+--- @return string|nil
+function creature:ShiftBlockedReason()
+    if (self:CalculateNamedCustomAttribute("Shift Disabled") or 0) > 0 then
+        local reason = nil
+        for _,modification in ipairs(self:DescribeModificationsToNamedCustomAttribute("Shift Disabled")) do
+            reason = modification.key
+        end
+        return reason or "an effect"
+    end
+    if self:CannotShiftBecauseOfDifficultTerrain() then
+        return DIFFICULT_TERRAIN_REASON
+    end
+    return nil
+end
+
+--- The reason the token's red boot gives, or nil for no boot. A condition or
+--- ongoing effect (e.g. Slowed) already shows its own icon saying it stops
+--- shifting, so it gets no boot; other "Shift Disabled" sources (an aura) do.
+--- @return string|nil
+function creature:ShiftBlockedIconReason()
+    if (self:CalculateNamedCustomAttribute("Shift Disabled") or 0) > 0 then
+        local shownByIcon = {}
+        for _,tableName in ipairs{CharacterCondition.tableName, CharacterOngoingEffect.tableName} do
+            for _,entry in unhidden_pairs(dmhub.GetTable(tableName) or {}) do
+                shownByIcon[entry.name] = true
+            end
+        end
+        for _,modification in ipairs(self:DescribeModificationsToNamedCustomAttribute("Shift Disabled")) do
+            if not shownByIcon[modification.key] then
+                return modification.key
+            end
+        end
+        return nil
+    end
+    if self:CannotShiftBecauseOfDifficultTerrain() then
+        return DIFFICULT_TERRAIN_REASON
+    end
+    return nil
+end
+
+--- What the shift prompt and the movement tooltip say when this creature tries
+--- to shift but can't, or nil if it can. Plain text: callers add the red styling.
+--- @return string|nil
+function creature:CannotShiftMessage()
+    local reason = self:ShiftBlockedReason()
+    if reason == nil then
+        return nil
+    end
+    if reason == DIFFICULT_TERRAIN_REASON then
+        return "You cannot shift currently due to difficult terrain."
+    end
+    return string.format("You cannot shift currently (%s).", reason)
+end
+--End cannot shift.
 
 --- @param flags {shifting: boolean} if true, the creature is shifting.
 --- @return boolean true if the creature can navigate difficult terrain, false if it cannot.
@@ -9354,8 +9541,9 @@ function creature:GetMovementRestrictionFilter(token)
     end
 end
 
-function creature:MoveToLocPermitted(loc)
-
+--The filter built from this creature's movement-restricting modifiers, or false
+--when none restricts where it may step. Kept until temporary state is cleared.
+local function MovementRestrictionCalculation(self)
     local calculation = rawget(self, "_tmp_movementRestrictionCalculation")
     if calculation == nil then
         calculation = self:GetMovementRestrictionFilter(dmhub.LookupToken(self))
@@ -9365,12 +9553,25 @@ function creature:MoveToLocPermitted(loc)
 
         self._tmp_movementRestrictionCalculation = calculation
     end
+    return calculation
+end
 
+function creature:MoveToLocPermitted(loc)
+    local calculation = MovementRestrictionCalculation(self)
     if calculation then
         return calculation(loc)
     end
 
     return true
+end
+
+--- False when MoveToLocPermitted would permit every square right now. The
+--- engine asks once per path search and then skips the per-step call. Code that
+--- wraps MoveToLocPermitted must wrap this too, returning true whenever its
+--- wrapper might refuse a square.
+--- @return boolean
+function creature:HasMoveToLocRestrictions()
+    return MovementRestrictionCalculation(self) ~= false
 end
 
 dmhub.RegisterEventHandler("ClearTemporaryState", function()

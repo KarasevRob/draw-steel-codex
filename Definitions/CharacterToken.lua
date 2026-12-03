@@ -289,8 +289,9 @@ function CharacterToken:TryFall() end
 
 --- Move
 --- @param loc Loc The location to move to.
---- @param options {maxCost: nil|number, straightline: nil|boolean, ignorecreatures: nil|boolean, moveThroughFriends: nil|boolean, ignoreFalling: nil|boolean, movementType: nil|MovementType, jumpHeight: nil|number, freeMovement: nil|boolean, playerMovement: nil|boolean, chargeDistance: nil|number, chargeJumpLanding: nil|boolean, chargeJumpOutcome: nil|boolean, chargeJumpDistance: nil|number, objectSpeed: nil|number, objectEase: nil|'linear'|'in'|'out'|'inout', flightAltitude: nil|number}
+--- @param options {maxCost: nil|number, straightline: nil|boolean, ignorecreatures: nil|boolean, moveThroughFriends: nil|boolean, ignoreFalling: nil|boolean, movementType: nil|MovementType, jumpHeight: nil|number, freeMovement: nil|boolean, playerMovement: nil|boolean, chargeDistance: nil|number, chargeJumpLanding: nil|boolean, chargeJumpOutcome: nil|boolean, chargeJumpDistance: nil|number, objectSpeed: nil|number, objectEase: nil|'linear'|'in'|'out'|'inout', flightAltitude: nil|number, avoidOpportunityAttacks: nil|{attackers: CharacterToken[], penalty: nil|number, budget: nil|number}}
 --- jumpHeight (only meaningful with movementType='jump'): the jump distance in tiles; the mover clears height-limited walls up to this many tiles tall.
+--- avoidOpportunityAttacks (a walk that is not a shift or forced): route around the reach of these enemies, taking the route that provokes the fewest opportunity attacks, then the cheapest. budget (tenths of a square) is the most movement that route may spend; without it, no more than the shortest route. penalty is as in CalculatePathfindingArea. With no route within the budget, the shortest route is taken.
 --- freeMovement: this move is not the creature's move action, so it is exempt from the strict:movement remaining-budget clamp. Set it for ability-granted shifts and moves.
 --- playerMovement: the move was initiated directly by the user (e.g. the arrow keys). It is subject to the same gates as a mouse drag: the user must control the token, the game must not be frozen (unless the user is the Director), and under Strictly Enforce Movement Rules it must be this token's turn in combat. Returns nil when blocked.
 --- objectSpeed (map object tokens only): how fast the object slides to the destination, in tiles per second (default 20). Every client animates the same slide; the returned path's objectSlideDuration says how number it lasts.
@@ -427,11 +428,12 @@ function CharacterToken:ForcedPush(pushingToken, distanceInFeet) end
 --- @return any
 function CharacterToken:RunFunctionAtLoc(lualoc, fn) end
 
---- CalculatePathfindingArea
+--- Every square this token can reach with the given movement, and what reaching it costs. options.avoidOpportunityAttacks: attackers are the enemies who could make an opportunity attack on this token (the caller decides who can); each square's route is then the one provoking the fewest of them, then the cheapest, and its provokes says how many it provokes. penalty (default 1000, in tenths of a square) is what each attack weighs against movement when routes are ranked; it is never spent as movement. Ignored for shifts and forced movement.
 --- @param movementAllowanceDecis number The movement allowance in tenths of a tile.
 --- @param luaFlags nil|table
---- @return table<{x: number, y: number}, {loc: Loc, cost: number}>
-function CharacterToken:CalculatePathfindingArea(movementAllowanceDecis, luaFlags) end
+--- @param options nil|{avoidOpportunityAttacks: nil|{attackers: CharacterToken[], penalty: nil|number}}
+--- @return table<{x: number, y: number}, {loc: Loc, cost: number, provokes: nil|number}>
+function CharacterToken:CalculatePathfindingArea(movementAllowanceDecis, luaFlags, options) end
 
 --- AnimateAttack
 --- @param options {targetid: string, rollid: string, damage: integer, outcome: AttackAnimOutcome}
@@ -463,6 +465,12 @@ function CharacterToken:CalculateMovementPerimeter(movementAllowance, args) end
 --- @param jumpHeight number the height in tiles the jump clears; also the most the ground may rise above the takeoff along the line or at the landing tile.
 --- @return Loc[]
 function CharacterToken:CalculateJumpReachable(distance, jumpHeight) end
+
+--- The path MarkMovementArrow(targetLoc, {}) would find and draw, found without drawing anything: the same search, from this token's location, nil where it finds none. With a cache, searches from the same spot share the move costs they have worked out; the cache must not outlive the board state it was filled from. Does not move the token.
+--- @param targetLoc Loc
+--- @param cache nil|LuaChargeRouteCache Move costs remembered between calls (dmhub.CreateChargeRouteCache).
+--- @return nil|LuaPath
+function CharacterToken:FindPreviewPath(targetLoc, cache) end
 
 --- Draw a movement arrow. options.errorFrom (0-1) draws the arrow in the error color from that fraction of its length on (e.g. where a teleport loses line of effect). options.separate draws a new arrow of its own instead of replacing the one shared movement arrow, so several can show at once; Destroy() the result's marker to remove it (ClearMovementArrow does not). options.flightAltitude (a token that is flying, or can fly and is walking -- that one previews the take-off -- on a pathfound move): the absolute altitude to climb or descend to over the move, spread across the squares crossed and clamped to the ground and ceiling at the destination; the path costs one extra square per square of climb beyond one per square moved, and path.destination carries the altitude it ends at. options.movementType with options.straightline (not teleport, jump or rebound): plan the line exactly as Move with the same options does (its movementType, moveThroughFriends, forced, ignorecreatures, forcedMovementDistance and slide, and the target's altitude as the vertical part), so the arrow shows the move that will happen; waypoints are ignored, as Move ignores them on a straight line. options.path (a LuaPath, e.g. from dmhub.CreatePath) draws the arrow along that path exactly as given, with no pathfinding; targetLoc may be nil then. @see ClearMovementArrow to clear the movement arrow.
 --- @param targetLoc Loc

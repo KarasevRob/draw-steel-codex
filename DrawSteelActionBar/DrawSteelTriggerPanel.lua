@@ -41,10 +41,30 @@ local g_triggerPortraitSize = 34
 local g_triggerPortraitImageSize = 28
 local g_triggerPortraitMargin = 1
 
--- The candidate retarget list for a triggered ability that changes its target.
--- Shared with automatic redirects (RuleUtils), so both offer the same creatures.
-local function BuildRetargetCandidates(powerMod, symbols)
-    return RuleUtils.BuildRetargetCandidates(powerMod, symbols)
+-- True when a retarget trigger's no-cost option has nobody to move the strike onto
+-- (Shield! with no minion in reach). Its card is greyed out and can't be pressed,
+-- even by the Director, since the picker would be empty. Paid options such as
+-- the 1 essence summon stay available.
+--- @param triggerToken CharacterToken
+--- @param trigger ActiveTrigger
+--- @return boolean
+local function RetargetHasNoChoice(triggerToken, trigger)
+    --With several targets the player first picks which one to protect, so who
+    --could take the strike isn't known yet. Leave the card pressable.
+    if trigger.triggered or not trigger.powerRollModifier or #trigger.targets ~= 1 then
+        return false
+    end
+    local powerMod = trigger.powerRollModifier.powerRollModifier
+    --A trigger-before trigger's own ability picks the new target later.
+    if powerMod == nil or not powerMod:try_get("changeTarget", false) or powerMod:try_get("hasTriggerBefore", false) then
+        return false
+    end
+    local targetToken = dmhub.GetTokenById(trigger:GetTargetId())
+    local casterToken = trigger.casterid and dmhub.GetTokenById(trigger.casterid) or nil
+    if targetToken == nil or casterToken == nil then
+        return false
+    end
+    return not RuleUtils.HasLegalRetarget(trigger.powerRollModifier, triggerToken, casterToken, targetToken, trigger.originalAbilityRange, trigger)
 end
 
 -- Opens the retarget picker for a trigger whose triggerBefore flow has
@@ -68,22 +88,8 @@ local function RunTriggerRetargetChoice(element, triggerToken, trigger, targetId
         return
     end
 
-    local symbols = {
-        current = targetToken.properties:LookupSymbol{},
-        triggerer = triggerToken.properties:LookupSymbol{},
-        caster = casterToken.properties:LookupSymbol{},
-    }
-    local powerMod = trigger.powerRollModifier.powerRollModifier
-    local targets, retargetReasons = BuildRetargetCandidates(powerMod, symbols)
-    RuleUtils.RemoveRetargetStrikeTargets(targets, trigger, targetId)
+    local targets, retargetReasons, sourceToken, range, rangeType = RuleUtils.RetargetCandidates(trigger.powerRollModifier, triggerToken, casterToken, targetToken, trigger.originalAbilityRange, trigger)
     local allowOriginal = RuleUtils.RetargetAllowsOriginal(trigger)
-
-    local sourceToken, range, rangeType = RuleUtils.RetargetRange(trigger.powerRollModifier, triggerToken, casterToken, trigger.originalAbilityRange, symbols)
-    --the new target must be one the striking creature could actually
-    --hit: inside the strike's distance and in its line of effect.
-    if rangeType == "ability" then
-        RuleUtils.AddRetargetRangeReasons(targets, retargetReasons, sourceToken, range)
-    end
 
     local controller = element:Get("abilityController")
     if controller == nil then
@@ -712,6 +718,33 @@ mod.shared.CreateTriggerPanel = function()
 							panel = nil
 						end
 
+						--A creature can come into reach (or leave it) while the prompt is up,
+						--so rebuild the card whenever its greyed-out state should change.
+						local noRetargetChoice = RetargetHasNoChoice(g_token, trigger)
+						if panel ~= nil and panel.data.noRetargetChoice ~= noRetargetChoice then
+							panel = nil
+						end
+
+						--Red note when the trigger would shift its owner but the owner can't
+						--shift. That can change while the prompt is up (stepping out of terrain).
+						--A multi-mode trigger is checked per mode: only the modes that shift warn.
+						local usesModes = trigger:UsesModeHeading()
+						local shiftWarning = trigger:ShiftBlockedWarning(g_token.properties, usesModes and trigger:ModeIndexForTriggered(true) or nil)
+						--- @type table<integer, string|false>
+						local modeShiftWarnings = {}
+						local shiftWarningKey = {shiftWarning or ""}
+						if usesModes then
+							for index in ipairs(trigger.modes) do
+								local modeWarning = trigger:ShiftBlockedWarning(g_token.properties, trigger:ModeIndexForTriggered(index))
+								modeShiftWarnings[index] = modeWarning or false
+								shiftWarningKey[#shiftWarningKey+1] = modeWarning or ""
+							end
+						end
+						local shiftWarningsKey = table.concat(shiftWarningKey, "|")
+						if panel ~= nil and panel.data.shiftWarningsKey ~= shiftWarningsKey then
+							panel = nil
+						end
+
 						if panel == nil then
 							--A trigger with several modes draws one card per mode. The
 							--trigger's own name and prompt then move to heading boxes
@@ -837,29 +870,8 @@ mod.shared.CreateTriggerPanel = function()
                                         if targetToken == nil or casterToken == nil then
                                             return
                                         end
-                                        local symbols = {
-                                            current = targetToken.properties:LookupSymbol{},
-                                            triggerer = g_token.properties:LookupSymbol{},
-                                            caster = casterToken.properties:LookupSymbol{},
-                                        }
-                                        local targets, retargetReasons = BuildRetargetCandidates(trigger.powerRollModifier.powerRollModifier, symbols)
-                                        RuleUtils.RemoveRetargetStrikeTargets(targets, trigger, trigger.targets[1])
+                                        local targets, retargetReasons, sourceToken, range, rangeType = RuleUtils.RetargetCandidates(trigger.powerRollModifier, g_token, casterToken, targetToken, trigger.originalAbilityRange, trigger)
                                         local allowOriginal = RuleUtils.RetargetAllowsOriginal(trigger)
-
-                                        local sourceToken = g_token
-                                        local range = tonumber(ExecuteGoblinScript(trigger.powerRollModifier.range, g_token.properties:LookupSymbol(symbols), 10))
-                                        local rangeType = trigger.powerRollModifier.powerRollModifier:try_get("changeTargetRange", "none")
-                                        if rangeType == "ability" then
-                                            sourceToken = casterToken
-                                            range = trigger.originalAbilityRange
-                                        elseif rangeType == "distance" then
-                                            range = trigger.powerRollModifier.powerRollModifier:try_get("changeTargetDistance", 10)
-                                        end
-                                        --the new target must be one the striking creature could actually
-                                        --hit: inside the strike's distance and in its line of effect.
-                                        if rangeType == "ability" then
-                                            RuleUtils.AddRetargetRangeReasons(targets, retargetReasons, sourceToken, range)
-                                        end
 
                                         element:Get("abilityController"):FireEventTree("chooseTarget", {
                                             sourceToken = sourceToken,
@@ -1081,29 +1093,8 @@ mod.shared.CreateTriggerPanel = function()
                                             if targetToken == nil or casterToken == nil then
                                                 return
                                             end
-                                            local symbols = {
-                                                current = targetToken.properties:LookupSymbol{},
-                                                triggerer = g_token.properties:LookupSymbol{},
-                                                caster = casterToken.properties:LookupSymbol{},
-                                            }
-                                            local targets, retargetReasons = BuildRetargetCandidates(trigger.powerRollModifier.powerRollModifier, symbols)
-                                            RuleUtils.RemoveRetargetStrikeTargets(targets, trigger, trigger.targets[1])
+                                            local targets, retargetReasons, sourceToken, range, rangeType = RuleUtils.RetargetCandidates(trigger.powerRollModifier, g_token, casterToken, targetToken, trigger.originalAbilityRange, trigger)
                                             local allowOriginal = RuleUtils.RetargetAllowsOriginal(trigger)
-
-                                            local sourceToken = g_token
-                                            local range = tonumber(ExecuteGoblinScript(trigger.powerRollModifier.range, g_token.properties:LookupSymbol(symbols), 10))
-                                            local rangeType = trigger.powerRollModifier.powerRollModifier:try_get("changeTargetRange", "none")
-                                            if rangeType == "ability" then
-                                                sourceToken = casterToken
-                                                range = trigger.originalAbilityRange
-                                            elseif rangeType == "distance" then
-                                                range = trigger.powerRollModifier.powerRollModifier:try_get("changeTargetDistance", 10)
-                                            end
-                                            --the new target must be one the striking creature could actually
-                                            --hit: inside the strike's distance and in its line of effect.
-                                            if rangeType == "ability" then
-                                                RuleUtils.AddRetargetRangeReasons(targets, retargetReasons, sourceToken, range)
-                                            end
 
                                             element:Get("abilityController"):FireEventTree("chooseTarget", {
                                                 sourceToken = sourceToken,
@@ -1276,7 +1267,7 @@ mod.shared.CreateTriggerPanel = function()
                                     ord = trigger.timestamp,
                                     rays = {},
                                 },
-								classes = {"triggerPanel"},
+								classes = {"triggerPanel", cond(noRetargetChoice, "unavailableMode")},
                                 blurBackground = true,
 
                                 --targetids narrows the rays to one mode's subjects: a mode card fires
@@ -1332,6 +1323,10 @@ mod.shared.CreateTriggerPanel = function()
                                 --chosenTargetId is only passed when ChooseTriggerTarget re-runs
                                 --this press with the target picked on the map.
                                 press = function(element, chosenTargetId)
+                                    --greyed out: nobody can take the strike, so there is nothing to pick.
+                                    if noRetargetChoice then
+                                        return
+                                    end
                                     if chosenTargetId == nil and (not trigger.triggered) then
                                         local live = availableTriggers ~= nil and availableTriggers[key] or trigger
                                         if live:NeedsTargetChoice() then
@@ -1352,29 +1347,8 @@ mod.shared.CreateTriggerPanel = function()
                                         if targetToken == nil or casterToken == nil then
                                             return
                                         end
-                                        local symbols = {
-                                            current = targetToken.properties:LookupSymbol{},
-                                            triggerer = g_token.properties:LookupSymbol{},
-                                            caster = casterToken.properties:LookupSymbol{},
-                                        }
-                                        local targets, retargetReasons = BuildRetargetCandidates(trigger.powerRollModifier.powerRollModifier, symbols)
-                                        RuleUtils.RemoveRetargetStrikeTargets(targets, trigger, targetId)
+                                        local targets, retargetReasons, sourceToken, range, rangeType = RuleUtils.RetargetCandidates(trigger.powerRollModifier, g_token, casterToken, targetToken, trigger.originalAbilityRange, trigger)
                                         local allowOriginal = RuleUtils.RetargetAllowsOriginal(trigger)
-
-                                        local sourceToken = g_token
-                                        local range = tonumber(ExecuteGoblinScript(trigger.powerRollModifier.range, g_token.properties:LookupSymbol(symbols), 10))
-                                        local rangeType = trigger.powerRollModifier.powerRollModifier:try_get("changeTargetRange", "none")
-                                        if rangeType == "ability" then
-                                            sourceToken = casterToken
-                                            range = trigger.originalAbilityRange
-                                        elseif rangeType == "distance" then
-                                            range = trigger.powerRollModifier.powerRollModifier:try_get("changeTargetDistance", 10)
-                                        end
-                                        --the new target must be one the striking creature could actually
-                                        --hit: inside the strike's distance and in its line of effect.
-                                        if rangeType == "ability" then
-                                            RuleUtils.AddRetargetRangeReasons(targets, retargetReasons, sourceToken, range)
-                                        end
 
                                         element:Get("abilityController"):FireEventTree("chooseTarget", {
                                             sourceToken = sourceToken,
@@ -1698,14 +1672,24 @@ mod.shared.CreateTriggerPanel = function()
             height = "auto",
             width = "100%-36",
 								gui.Label{
-									classes = {"triggerTitle"},
+									classes = {"triggerTitle", cond(noRetargetChoice, "unavailableMode")},
                                     interactable = false,
 									text = cardTitle,
 								},
 								gui.Label{
-									classes = {"triggerRules"},
+									classes = {"triggerRules", cond(noRetargetChoice, "unavailableMode")},
                                     markdown = true,
 									text = StringInterpolateGoblinScript(cardRules, g_token.properties:LookupSymbol{}),
+								},
+								gui.Label{
+									classes = {"triggerUnavailableNote", cond(not noRetargetChoice, "collapsed")},
+									interactable = false,
+									text = "No creature can take the strike.",
+								},
+								gui.Label{
+									classes = {"triggerUnavailableNote", cond(shiftWarning == nil, "collapsed")},
+									interactable = false,
+									text = shiftWarning or "",
 								},
 								gui.Panel{
 									width = "100%",
@@ -1774,6 +1758,13 @@ mod.shared.CreateTriggerPanel = function()
 								--dimmed and annotated, and stays pressable: the table
 								--can always agree to allow it.
 								local unavailable = option.unavailable == true
+
+								--A power-roll trigger's options are extra spends on the same action,
+								--so they share its warning; a mode has its own.
+								local optionShiftWarning = shiftWarning
+								if usesModes then
+									optionShiftWarning = modeShiftWarnings[index] or nil
+								end
 
 								--On a merged card each mode carries the subjects whose own
 								--prompt offers it, since a mode's condition is tested against
@@ -1855,6 +1846,11 @@ mod.shared.CreateTriggerPanel = function()
                                             interactable = false,
                                             markdown = true,
                                             text = tostring(option.conditionReason or ""),
+                                        },
+                                        gui.Label{
+                                            classes = {"triggerUnavailableNote", cond(optionShiftWarning == nil, "collapsed")},
+                                            interactable = false,
+                                            text = optionShiftWarning or "",
                                         },
                                         gui.Panel{
                                             classes = {cond(#modeTargetPanels == 0, "collapsed")},
@@ -1952,29 +1948,8 @@ mod.shared.CreateTriggerPanel = function()
                                             if targetToken == nil or casterToken == nil then
                                                 return
                                             end
-                                            local symbols = {
-                                                current = targetToken.properties:LookupSymbol{},
-                                                triggerer = g_token.properties:LookupSymbol{},
-                                                caster = casterToken.properties:LookupSymbol{},
-                                            }
-                                            local targets, retargetReasons = BuildRetargetCandidates(trigger.powerRollModifier.powerRollModifier, symbols)
-                                            RuleUtils.RemoveRetargetStrikeTargets(targets, trigger, targetId)
+                                            local targets, retargetReasons, sourceToken, range, rangeType = RuleUtils.RetargetCandidates(trigger.powerRollModifier, g_token, casterToken, targetToken, trigger.originalAbilityRange, trigger)
                                             local allowOriginal = RuleUtils.RetargetAllowsOriginal(trigger)
-
-                                            local sourceToken = g_token
-                                            local range = tonumber(ExecuteGoblinScript(trigger.powerRollModifier.range, g_token.properties:LookupSymbol(symbols), 10))
-                                            local rangeType = trigger.powerRollModifier.powerRollModifier:try_get("changeTargetRange", "none")
-                                            if rangeType == "ability" then
-                                                sourceToken = casterToken
-                                                range = trigger.originalAbilityRange
-                                            elseif rangeType == "distance" then
-                                                range = trigger.powerRollModifier.powerRollModifier:try_get("changeTargetDistance", 10)
-                                            end
-                                            --the new target must be one the striking creature could actually
-                                            --hit: inside the strike's distance and in its line of effect.
-                                            if rangeType == "ability" then
-                                                RuleUtils.AddRetargetRangeReasons(targets, retargetReasons, sourceToken, range)
-                                            end
 
                                             element:Get("abilityController"):FireEventTree("chooseTarget", {
                                                 sourceToken = sourceToken,
@@ -2060,6 +2035,8 @@ mod.shared.CreateTriggerPanel = function()
                                 vmargin = 4,
                                 data = {
                                     targetsKey = targetsKey,
+                                    noRetargetChoice = noRetargetChoice,
+                                    shiftWarningsKey = shiftWarningsKey,
                                 },
                                 children = children,
                             }

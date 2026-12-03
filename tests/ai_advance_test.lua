@@ -31,7 +31,8 @@ end
 function FindAbilityByName(abilities, name)
     for _,a in ipairs(abilities) do if a.name == name then return a end end
 end
-dmhub = {unitsPerSquare = 1, GenerateGuid = function() return "activity" end}
+dmhub = {unitsPerSquare = 1, GenerateGuid = function() return "activity" end,
+    CreateChargeRouteCache = function() return {} end}
 --The per-token AI activity registry (Creature.lua).
 local tokenActivity = {}
 creature = {GetTokenAIActivity = function(charid) return tokenActivity[charid] end,
@@ -57,10 +58,11 @@ function mover:Distance(enemy)
 end
 function mover:GetLineOfSight() return 1 end
 function mover:ClearMovementArrow() self.cleared = true end
-function mover:MarkMovementArrow(goal)
+function mover:FindPreviewPath(goal, cache)
+    assert(cache ~= nil, "searches share one cache")
     local cost = goal.x < 5 and 200 or 90
     if self.unreachable and goal.x < 5 then return nil end
-    return {path = {destination = goal, cost = cost, steps = {start, nearStep, farStep, goal}}}
+    return {destination = goal, cost = cost, steps = {start, nearStep, farStep, goal}}
 end
 local ai = setmetatable({enemyTokens = {nearEnemy, farEnemy}}, {__index = MonsterAI})
 function ai:GetMovementToken() return mover end
@@ -136,6 +138,7 @@ MonsterAI.MoveMatchesMonster = function() return true end
 MonsterAI.Holds = function() return false end
 --the actor does not avoid opportunity attacks (one scoring pass).
 MonsterAI.OpportunityAttackers = function() return nil end
+MonsterAI.OpportunityAttackThreat = function() return nil end
 local actor = {valid = true, properties = {minion = false, monster_type = "Test",
     has_key = function() return true end}}
 local selector = setmetatable({token = actor, abilities = {}, moves = {}, try_get = try_get}, {__index = MonsterAI})

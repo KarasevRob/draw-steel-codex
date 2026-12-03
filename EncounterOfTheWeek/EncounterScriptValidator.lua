@@ -395,9 +395,25 @@ local function Report(parse)
             --each mode line overrides it in that mode only, so name the mode.
             for _, ins in ipairs(beat.setup or {}) do
                 if ins.kind == "consequence" and ins.mode ~= nil then
+                    --Deadly Mode never retreats (EncounterOfTheWeekGame.Consequence): report what plays.
+                    local consequence = ins.consequence
+                    if ins.mode == "deadly" and consequence == "retreat" then
+                        consequence = "death"
+                    end
                     Row(1, "rule", "%s", T("author.validator.report.setup_consequence_in_mode", {
-                        mode = ins.mode, text = T("author.validator.report.setup_consequence_" .. ins.consequence) }))
+                        mode = ins.mode, text = T("author.validator.report.setup_consequence_" .. consequence) }))
                 end
+            end
+        end
+
+        for _, n in ipairs(beat.narrations or {}) do
+            Row(1, "entry", "%s", T("author.validator.report.narration", { name = tostring(n.name) }))
+            if n.event ~= nil then
+                Row(2, "rule", "%s", T("author.validator.report.narration_when", {
+                    when = EncounterScript.NarrationEventText(n.event), ["repeat"] = EncounterScript.NarrationRepeatText(n["repeat"]) }))
+            end
+            for _, l in ipairs(n.lines or {}) do
+                Row(2, "flavour", "%s", T("author.validator.report.narration_line", { text = tostring(l.text) }))
             end
         end
 
@@ -1048,6 +1064,20 @@ function EncounterScriptValidator.BuildReport(docid, partyid)
     end
     for _, problem in ipairs(EncounterScriptValidator.StartOnlyConflicts(reinforcementScript)) do
         problems[#problems + 1] = problem
+    end
+    --"## Narration:" sections about monsters, abilities or reinforcements the fight does not have.
+    local narration = rawget(_G, "EncounterCombatNarration")
+    if narration ~= nil then
+        for _, beat in ipairs(parse.beats or {}) do
+            if beat.kind == "encounter" then
+                local ok, list = pcall(narration.Problems, beat, function(island)
+                    return EncounterReinforcements.IslandEncounter(reinforcementScript, island)
+                end)
+                for _, problem in ipairs(ok and list or {}) do
+                    problems[#problems + 1] = problem
+                end
+            end
+        end
     end
     --Only one script in a map's folder ever plays: warn about the others.
     if docMap ~= nil then

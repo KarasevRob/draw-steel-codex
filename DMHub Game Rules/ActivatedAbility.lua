@@ -2829,6 +2829,22 @@ function ActivatedAbility:CanAfford(casterToken, options)
 	return self:GetCost(casterToken, options).canAfford
 end
 
+--The cost options for paying a cast: its chosen mode and charges. Payment sites that
+--build fresh options pass `mode` themselves; the rest carry the cast's symbols. Without
+--the mode, a cost written per mode ("2 when Mode >= 2 else 0") was priced as mode 1, so
+--casts with no costOverride (Monster AI, invoked abilities) never paid it.
+--- @param options nil|table
+--- @return table
+function ActivatedAbility.PaymentCostOptions(options)
+    options = options or {}
+    local symbols = options.symbols
+    local mode = options.mode
+    if mode == nil and type(symbols) == "table" then
+        mode = rawget(symbols, "mode")
+    end
+    return { mode = tonumber(mode) or 1, charges = options.charges }
+end
+
 function ActivatedAbility.ExpectedResourceConsumptionFromCurrentCast()
     local info = ActivatedAbility.CurrentCastInfo()
     if info == nil or info.options == nil then
@@ -2840,7 +2856,7 @@ function ActivatedAbility.ExpectedResourceConsumptionFromCurrentCast()
     end
 
     local result = {}
-    local cost = info.options.costOverride or info.ability:GetCost(info.casterToken)
+    local cost = info.options.costOverride or info.ability:GetCost(info.casterToken, ActivatedAbility.PaymentCostOptions(info.options))
 	for i,entry in ipairs(cost.details) do
 		for _,payment in ipairs(entry.paymentOptions) do
             result[payment.resourceid] = (result[payment.resourceid] or 0) + (payment.quantity or 1)
@@ -2852,7 +2868,7 @@ end
 
 function ActivatedAbility:WillBecomeStrained(casterToken, options)
     local totalCost = 0
-	local cost = options.costOverride or self:GetCost(casterToken)
+	local cost = options.costOverride or self:GetCost(casterToken, ActivatedAbility.PaymentCostOptions(options))
 	for i,entry in ipairs(cost.details) do
 		for _,payment in ipairs(entry.paymentOptions) do
             if payment.resourceid == CharacterResource.heroicResourceId then
@@ -2897,7 +2913,7 @@ function ActivatedAbility:ConsumeResources(casterToken, options)
             description = "Consume Action Resources",
 
             execute = function()
-                local cost = options.costOverride or self:GetCost(tok)
+                local cost = options.costOverride or self:GetCost(tok, ActivatedAbility.PaymentCostOptions(options))
 
                 local resourceTable = dmhub.GetTable("characterResources")
 
@@ -3476,12 +3492,13 @@ end
 
 local g_castStartHandlers = {}
 
---- Registers fn(ability, casterToken, options) to run synchronously at the start of every
---- ActivatedAbility:Cast, before any cost is paid or the cast's coroutine starts. It must
---- not yield. Turn Rewind uses it to checkpoint the board before an ability.
+--- Registers fn(ability, casterToken, options, targets) to run synchronously at the start of
+--- every ActivatedAbility:Cast, before any cost is paid or the cast's coroutine starts. It
+--- must not yield or change targets. Turn Rewind uses it to checkpoint the board before an
+--- ability and to record the cast so it can be cast again.
 --- Handlers run in ascending priority (default 0), then registration order; a handler
 --- that changes the board should use a positive priority so checkpoints run first.
---- @param fn fun(ability: ActivatedAbility, casterToken: CharacterToken, options: table|nil)
+--- @param fn fun(ability: ActivatedAbility, casterToken: CharacterToken, options: table|nil, targets: AbilityTarget[])
 --- @param priority? number
 function ActivatedAbility.RegisterCastStartHandler(fn, priority)
 	local entry = {fn = fn, priority = priority or 0, order = #g_castStartHandlers + 1}
@@ -3492,6 +3509,23 @@ function ActivatedAbility.RegisterCastStartHandler(fn, priority)
 		end
 		return a.order < b.order
 	end)
+end
+
+--- Finishes a cast that is refused before it starts, as an aborted cast. Its caller may
+--- be waiting on it: a triggered ability's finish handlers complete the Monster AI's
+--- reaction wait and release event waits. Does nothing if the cast already finished.
+--- @param ability ActivatedAbility
+--- @param casterToken nil|CharacterToken
+--- @param options nil|table
+function ActivatedAbility.FinishRefusedCast(ability, casterToken, options)
+	if options == nil or options.executedFinish then
+		return
+	end
+	options.executedFinish = true
+	options.abort = true
+	for _,handler in ipairs(options.OnFinishCastHandlers or {}) do
+		handler(ability, casterToken, options)
+	end
 end
 
 --casterToken: a token representing the caster.
@@ -3509,19 +3543,13 @@ function ActivatedAbility:Cast(casterToken, targets, options)
 		--The cast never starts, but its caller may be waiting on it: a triggered
 		--ability's finish handlers complete the Monster AI's reaction wait and
 		--release event waits (237AHPF5 hung on Judgment). Run them as an abort.
-		if options ~= nil and not options.executedFinish then
-			options.executedFinish = true
-			options.abort = true
-			for _,handler in ipairs(options.OnFinishCastHandlers or {}) do
-				handler(self, casterToken, options)
-			end
-		end
+		ActivatedAbility.FinishRefusedCast(self, casterToken, options)
 		return
 	end
 
 	--a broken handler must never stop the cast itself.
 	for _,handler in ipairs(g_castStartHandlers) do
-		local ok, err = pcall(handler.fn, self, casterToken, options)
+		local ok, err = pcall(handler.fn, self, casterToken, options, targets)
 		if not ok then
 			print("Cast:: cast start handler failed:", err)
 		end
@@ -3654,6 +3682,7 @@ function ActivatedAbility:Cast(casterToken, targets, options)
 				--consume resources because no behaviors generally means they have their own behavior and just want to record resource usage.
 				self:ConsumeResources(casterToken, {
 					costOverride = options.costOverride,
+					mode = options.symbols and options.symbols.mode,
 				})
 				continueCasting = function()
 					self:FinishCast(casterToken, options)
@@ -3667,6 +3696,7 @@ function ActivatedAbility:Cast(casterToken, targets, options)
 				if options.pay and not options.alreadyPaid then
 					self:ConsumeResources(casterToken, {
 						costOverride = options.costOverride,
+						mode = options.symbols and options.symbols.mode,
 					})
 					options.alreadyPaid = true
 				end
@@ -7588,16 +7618,18 @@ dmhub.RegisterEventHandler("refreshTables", function(keys)
 	end
 end)
 
---Reset-turn / backup-restore teardown. Fires on every client whenever a
---minor- backupid lands (CombatCheckpoint.Restore). Sets the abort flag on
---every live cast coroutine so CastCoroutine breaks at the next behavior
---boundary and unwinds through FinishCast (which marks the chat message
---"aborted"). Also clears any unsubmitted dice preview.
---A cast waiting on another client (a roll it asked someone else for) would not reach
---that boundary until they answered, so its roll requests are withdrawn, which ends the
---wait on both sides. A cast still parked somewhere after FORCE_CLOSE_CANCELLED_CAST_SECONDS
---is force-closed. Every client does this for its own casts.
-dmhub.RegisterEventHandler("restoreFromBackup", function()
+--- Cancels every cast THIS client is running. Sets the abort flag on each live
+--- cast coroutine so CastCoroutine breaks at the next behavior boundary and
+--- unwinds through FinishCast (which marks the chat message "aborted"), and
+--- clears any unsubmitted dice preview. A cast waiting on another client (a roll
+--- it asked someone else for) would not reach that boundary until they answered,
+--- so its roll requests are withdrawn, which ends the wait on both sides. A cast
+--- still parked somewhere after FORCE_CLOSE_CANCELLED_CAST_SECONDS is force-closed.
+--- Nothing is undone: Revert Turn restores the board afterwards, a won fight
+--- (Encounter of the Week) just ends. Each client must call it for its own casts.
+--- @param reason string for the log
+--- @return integer cancelled how many casts were told to stop
+function ActivatedAbility.CancelAllCasts(reason)
     local cancelled = 0
     for co, info in pairs(ActivatedAbility.coroutineStorage) do
         if coroutine.status(co) ~= "dead" and info.options ~= nil then
@@ -7610,6 +7642,7 @@ dmhub.RegisterEventHandler("restoreFromBackup", function()
     dmhub.CancelCurrentRoll()
 
     if cancelled > 0 then
+        printf("CASTCANCEL:: %s: cancelled %d cast(s)", tostring(reason), cancelled)
         dmhub.Schedule(FORCE_CLOSE_CANCELLED_CAST_SECONDS, function()
             if mod.unloaded then
                 return
@@ -7617,6 +7650,13 @@ dmhub.RegisterEventHandler("restoreFromBackup", function()
             ActivatedAbility.ForceCloseCancelledCasts()
         end)
     end
+    return cancelled
+end
+
+--Reset-turn / backup-restore teardown. Fires on every client whenever a
+--minor- backupid lands (CombatCheckpoint.Restore).
+dmhub.RegisterEventHandler("restoreFromBackup", function()
+    ActivatedAbility.CancelAllCasts("restore from backup")
 end)
 
 --- The "Applied by ..." line recorded on an ongoing effect an ability applies. An

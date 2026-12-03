@@ -78,8 +78,8 @@ never advances, because walking toward the enemy takes it out of cover and
 gives it away. Instead it runs "Reposition while hidden"
 (`ExecuteHiddenReposition`), once per turn: it moves with its remaining
 movement to a random reachable square where it stays hidden, and the engine's
-route there (checked with `MarkMovementArrow`, which shows the path `Move`
-will take) must keep it hidden on every square. `ai:StaysHiddenAt(token, loc)`
+route there (checked with `FindPreviewPath`, the path `MarkMovementArrow`
+shows and `Move` will take, found without drawing) must keep it hidden on every square. `ai:StaysHiddenAt(token, loc)`
 is the per-square test: concealment there or cover from every relevant enemy
 (the `canhidehere` test), and no enemy adjacent. Squares that provoke an
 opportunity attack are skipped. At most `MonsterAI.hiddenRepositionRouteTries`
@@ -130,7 +130,9 @@ token, loc, subject)`, where `subject` is the creature whose filters are
 checked), cached per frame.
 
 - **Avoid**: AI-driven creatures never step into the zone (a wrap of
-  `creature:MoveToLocPermitted`, which every non-forced path search consults),
+  `creature:MoveToLocPermitted`, which every non-forced path search consults;
+  `creature:HasMoveToLocRestrictions` is wrapped with it, because the engine
+  skips the per-step call for a creature whose answer is false),
   never plan to end in it, and leave one they stand in ("Leave avoided zone").
   The filter is checked on the mover and, for a mount, its riders.
 - **Force Into**: the Push!/Pull!/Slide! prompt prefers landings in the zone,
@@ -169,7 +171,7 @@ the normal move cycles:
   here!": `MonsterAI.retreatSpeech`).
 - `PlanRetreat` compares walking, dashing (main action as a move) and
   Disengage plus a dash, routes each to the reachable Retreat square (checked
-  with `MarkMovementArrow`, `MonsterAI.retreatRouteTries` routes), and ranks
+  with `FindPreviewPath`, `MonsterAI.retreatRouteTries` routes), and ranks
   them by: reaches the zone, then fewer opportunity attacks along the route
   (`OpportunityAttacksAlongRoute`), then keeps the main action, then shorter.
 - With the main action kept, it first takes a parting strike from where it
@@ -180,6 +182,24 @@ the normal move cycles:
   `LiveEncounter:RecordRetreat` (`live:GetRetreated()`), which Encounter of the
   Week stores with the part's result (`retreats`, `retreated`).
 - A creature with no route at all fights on as normal.
+
+### Narration sources
+
+Something outside the AI can put read-aloud text up as each beat is about to
+play: `MonsterAI.RegisterNarrationSource(id, {active = fn, beat = fn})`.
+`AwaitPlanPreview` (every beat's funnel) offers the preview to each source
+before showing it (`NarrateBeat`); `beat(ai, preview)` returns the server time
+its narration finishes, or nil. After Proceed the AI waits for that time
+(`WaitForNarration`, at most 30s, stops with the AI). Villain actions and the
+once-per-combat retreat shout use `NarrateAndWait`, with `preview.villain` /
+`preview.retreat` set. `MonsterAI.BeatPreviewsOn()` is true while any source's
+`active()` is, so previews are built even with pauses off. Beats whose actor is
+hidden from players are never offered. `MonsterAI.lua` starts the list empty,
+and Encounter of the Week (the one source, `EncounterCombatNarration.lua`)
+loads before this mod, so it registers from a background check rather than at
+load. `MonsterAI.ShowingPlanPreview()` (any client) returns the seq of the plan
+preview on the table, or nil once it is gone or Proceed was pressed; EotW keeps
+a narration that played over a preview on screen until that preview goes.
 
 ### Player reactions during AI movement
 
@@ -700,20 +720,32 @@ has `allMonsters = true`, so every monster uses it unless it is turned off):
   `TargetStaminaBias`. A behavior with `targetEdges` is also stored in
   `tactics`, so every strike planner, squad and free strike uses it.
   Area planners that score targets without edges do not see it.
-- **Avoid Opportunity Attacks**: when the creature starts next to enemies who
-  could make an opportunity attack (`ai:OpportunityAttackers`, mirroring the
-  checks in `creature:OnMove`), `FindAndExecuteMove` scores every move twice
+- **Avoid Opportunity Attacks**: the engine counts opportunity attacks along
+  each route. `ai:OpportunityAttackThreat` lists every enemy who could make
+  one, wherever they stand (`OpportunityAttackCapableEnemies`, mirroring the
+  checks in `creature:OnMove`: no bane on the free strike, can use triggered
+  abilities, not grabbed by the mover, the opportunity-attack filter).
+  `CalculateMovementPaths` passes it to `CalculatePathfindingArea`'s
+  `avoidOpportunityAttacks` for a walk (never a shift), so each square comes
+  with the route there that provokes the fewest attacks the movement allows,
+  and its `provokes`. An enemy left twice on one route counts once.
+  When some square still provokes, `FindAndExecuteMove` scores every move twice
   (`ChooseAvoidingOpportunityAttacks`): from only the squares that provoke
   nothing, then from every square. The second plan wins only when its
   destination provokes and it still scores higher after paying
   `MonsterAI.opportunityAttackPenalty` (0.8) per attack. A safe choice keeps
   the safe squares for the move's execution (`_tmp_oaSafeOnly`, honored by
-  `CalculateMovementPaths`). `CalculateMovementPaths` marks each square's
-  `provokes`; the advance fallback skips squares that provoke, and a minion
-  squad member never takes a strike position that provokes (a free strike
-  kills a minion): with no unclaimed target reachable safely it holds and
-  sits the strike out. It is an estimate from start and end squares: a route that
-  walks past an enemy it did not start next to is not seen.
+  `CalculateMovementPaths`). `MoveToken` passes Move's
+  `avoidOpportunityAttacks` with the planned square's cost as `budget`
+  (`OpportunityAttackMoveOptions`), so the walk follows a route as safe as the
+  planned one and no longer; a destination not in `self.paths` keeps to the
+  shortest route's length. The advance fallback skips squares that provoke,
+  and a minion squad member never takes a strike position that provokes (a
+  free strike kills a minion): with no unclaimed target reachable safely it
+  holds and sits the strike out. Not covered: planner-only areas larger than
+  `self.paths` (a dash) get route-safe paths but no second scoring pass; family
+  modules that call `CalculatePathfindingArea` or `Move` themselves don't pass
+  the threat; hex maps (the engine ignores it there).
 
 `MonsterAI.HasBehavior(token, id)` answers whether it is on: behavior sources
 first (the last one with an answer wins), then the `monsters` list; the panel's
@@ -840,8 +872,11 @@ actual action names and decision sequence remain readable.
 
 `ai:PlanningMemo()` holds answers that cannot change until the AI yields or
 acts: which enemies an ability may target from where the token stands, line of
-sight from a square to an enemy, charge probes, and the engine's charge route
-cache. The engine resumes the AI at most once a frame and nothing else runs
+sight from a square to an enemy (keyed by charid and `loc.str`, so every move
+scored shares it), the engine's movement area per creature, spot, allowance
+and flags (`ai:PathfindingArea`, which `CalculateMovementPaths` uses; it hands
+out a copy), charge probes, and the engine's charge route cache (which also
+keeps one walking move-cost function per mover and spot, with its step costs). The engine resumes the AI at most once a frame and nothing else runs
 while it plans, so the memo starts empty each frame; `MoveToken` and
 `ExecuteAbility` also clear it, because the AI's own actions change the board
 without yielding. Reuse it for any new per-square planning query whose answer

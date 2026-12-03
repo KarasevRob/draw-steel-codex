@@ -738,6 +738,18 @@ function MonsterAI.ClearPlanPreview()
     doc:CompleteChange("Monster AI plan preview cleared", {undoable = false})
 end
 
+--- The plan preview on the table now (its seq), or nil once nobody shows one
+--- or someone pressed Proceed on it. Any client may ask (narration banners
+--- stay up until the preview they played over goes).
+--- @return string|nil
+function MonsterAI.ShowingPlanPreview()
+    local data = mod:GetDocumentSnapshot(PREVIEW_DOC).data
+    if data.seq == nil or data.continued == data.seq then
+        return nil
+    end
+    return data.seq
+end
+
 --True when the players cannot see the token, so previewing it would give it away.
 local function HiddenFromPlayers(token)
     if TokenLeftMap(token) then
@@ -2926,19 +2938,42 @@ function creature:MoveToLocPermitted(loc)
     return true
 end
 
+--The engine skips the per-step MoveToLocPermitted call when this is false, so
+--it must be true whenever the Avoid block above might refuse a square.
+local g_baseHasMoveToLocRestrictions = creature.HasMoveToLocRestrictions
+function creature:HasMoveToLocRestrictions()
+    if g_baseHasMoveToLocRestrictions(self) then
+        return true
+    end
+    local frame = ZoneDirectivesFrame()
+    if not frame.any.avoid then
+        return false
+    end
+    return AvoidMoverState(frame, self).active
+end
+
 --Avoid Opportunity Attacks ---------------------------------------------------
 --A creature with this behavior (RegisterBehavior in MonsterAITactics.lua) plans
---its moves so it does not walk out of an adjacent enemy's reach, unless the
---plan that does is worth far more than the best one that does not.
+--its moves so it does not walk out of an enemy's reach, unless the plan that
+--does is worth far more than the best one that does not.
 --
---It is an estimate made from where the creature starts and where it ends: an
---enemy it starts next to and does not end next to gets an opportunity attack.
---It does not see a route that leaves and comes back, or one that walks past
---an enemy it did not start next to.
+--The engine counts the attacks along each route (OpportunityAttackThreat):
+--every square of a movement area comes with the route there that provokes the
+--fewest opportunity attacks the movement allows, and how many that is
+--(pathInfo.provokes). The move then follows such a route (MoveToken passes
+--Move's avoidOpportunityAttacks), so walking past a hero is avoided whenever a
+--way around fits the creature's movement. Only heroes who could actually strike
+--count: not one with a bane on the strike, one who cannot use triggered
+--abilities, or one the creature is grabbing (OpportunityAttackCapableEnemies).
 MonsterAI.avoidOpportunityAttacksBehavior = "Avoid Opportunity Attacks"
 --What each provoked opportunity attack costs a plan, in move score (a standard
 --signature move scores 1.0, a free strike 0.2).
 MonsterAI.opportunityAttackPenalty = 0.8
+--What each provoked attack weighs against movement when the engine ranks routes
+--to one square, in tenths of a square. Far more than any move costs, so a route
+--that provokes fewer attacks always wins when the movement allows it. It is
+--never spent as movement.
+MonsterAI.opportunityAttackRoutePenalty = 1000
 --Minion squads don't use this penalty: a free strike kills a minion, so squad
 --members never strike from a square that provokes one.
 
@@ -2967,10 +3002,63 @@ function MonsterAI:OpportunityAttackCapableEnemies(mover)
     return result
 end
 
+--- What the engine's path searches need to route this creature around
+--- opportunity attacks (CalculatePathfindingArea's and Move's
+--- avoidOpportunityAttacks): every enemy who could make one, wherever they
+--- stand. Nil when there are none or the creature does not have the Avoid
+--- Opportunity Attacks behavior.
+--- @param token CharacterToken
+--- @return {attackers: CharacterToken[], penalty: number}|nil
+function MonsterAI:OpportunityAttackThreat(token)
+    if not MonsterAI.HasBehavior(token, MonsterAI.avoidOpportunityAttacksBehavior) then
+        return nil
+    end
+    local mover = self:GetMovementToken(token)
+    if TokenLeftMap(mover) then
+        return nil
+    end
+    local memo = self:PlanningMemo()
+    local key = token.charid .. "@" .. mover.loc.str
+    local cached = memo.opportunityAttackThreat[key]
+    if cached ~= nil then
+        return cached or nil
+    end
+
+    local attackers = self:OpportunityAttackCapableEnemies(mover)
+    if #attackers == 0 then
+        memo.opportunityAttackThreat[key] = false
+        return nil
+    end
+    local threat = {attackers = attackers, penalty = MonsterAI.opportunityAttackRoutePenalty}
+    memo.opportunityAttackThreat[key] = threat
+    return threat
+end
+
+--- How many opportunity attacks a move ending at loc provokes: the engine's
+--- count along the route when loc is one of `paths` (a movement area), else
+--- the estimate from where the creature starts and ends.
+--- @param token CharacterToken
+--- @param paths table|boolean|nil self.paths, which is false when unset
+--- @param loc Loc|nil
+--- @return integer
+function MonsterAI:OpportunityAttacksForPlan(token, paths, loc)
+    if loc == nil then
+        return 0
+    end
+    for _,info in pairs(type(paths) == "table" and paths or {}) do
+        local pathLoc = info.loc
+        if pathLoc.x == loc.x and pathLoc.y == loc.y and pathLoc.floor == loc.floor then
+            return info.provokes or 0
+        end
+    end
+    return self:OpportunityAttacksProvokedAt(token, loc, self:OpportunityAttackers(token))
+end
+
 --- The enemies who could make an opportunity attack if this creature walked
 --- out of their reach now, or nil when there are none or it does not have the
 --- Avoid Opportunity Attacks behavior. Mirrors the observer checks in
---- creature:OnMove (Creature.lua) and the token HUD's preview.
+--- creature:OnMove (Creature.lua) and the token HUD's preview. Only used to
+--- estimate plans that end outside the movement area the engine counted.
 --- @param token CharacterToken
 --- @return CharacterToken[]|nil
 function MonsterAI:OpportunityAttackers(token)
@@ -3039,7 +3127,7 @@ function MonsterAI:ChooseAvoidingOpportunityAttacks(token, attackers, scoreMoves
     local allPaths = self.paths
     local safePaths = {}
     for key,info in pairs(allPaths or {}) do
-        if (info.provokes or self:OpportunityAttacksProvokedAt(token, info.loc, attackers)) == 0 then
+        if (info.provokes or 0) == 0 then
             safePaths[key] = info
         end
     end
@@ -3091,7 +3179,7 @@ function MonsterAI:ChooseAvoidingOpportunityAttacks(token, attackers, scoreMoves
     end
     local safeValue = Choice(safeScore, safeMove, safeSynthesized)
     local riskyValue, riskyLoc = Choice(riskyScore, riskyMove, riskySynthesized)
-    local provokes = self:OpportunityAttacksProvokedAt(token, riskyLoc, attackers)
+    local provokes = self:OpportunityAttacksForPlan(token, allPaths, riskyLoc)
     local penalized = riskyValue - MonsterAI.opportunityAttackPenalty*provokes
 
     if provokes > 0 and penalized > safeValue then
@@ -3147,6 +3235,45 @@ local function PathFlagsAreShift(flags)
     return false
 end
 
+--The engine's movement area (CalculatePathfindingArea) for a creature from
+--where it stands, remembered in the planning memo: every move scored in a pass
+--asks for the same area, and one search costs tens of milliseconds. Returns a
+--fresh copy each time, because callers drop and annotate squares.
+--- @param movementToken CharacterToken
+--- @param movementAllowanceDecis number
+--- @param flags? string[]
+--- @param threat? {attackers: CharacterToken[], penalty: number} from OpportunityAttackThreat: each square's route avoids opportunity attacks and carries provokes
+--- @return table<{x: number, y: number}, {loc: Loc, cost: number, provokes?: number}>
+function MonsterAI:PathfindingArea(movementToken, movementAllowanceDecis, flags, threat)
+    local flagNames = {}
+    for _,flag in pairs(flags or {}) do
+        flagNames[#flagNames+1] = tostring(flag)
+    end
+    table.sort(flagNames)
+    --ngameupdate as well, in case the board changed without the memo being cleared.
+    local key = table.concat({movementToken.charid, movementToken.loc.str,
+        tostring(movementAllowanceDecis), dmhub.ngameupdate, table.concat(flagNames, ","),
+        threat ~= nil and "oa" or ""}, "|")
+
+    local memo = self:PlanningMemo()
+    local area = memo.pathfindingAreas[key]
+    if area == nil then
+        local prof = ProfBegin("engine: CalculatePathfindingArea")
+        local options = threat ~= nil and {avoidOpportunityAttacks = threat} or nil
+        area = movementToken:CalculatePathfindingArea(movementAllowanceDecis, flags or {}, options)
+        ProfEnd(prof)
+        memo.pathfindingAreas[key] = area
+    else
+        ProfCount("pathfinding area memo hits")
+    end
+
+    local result = {}
+    for square,info in pairs(area) do
+        result[{square[1], square[2]}] = {loc = info.loc, cost = info.cost, provokes = info.provokes}
+    end
+    return result
+end
+
 function MonsterAI:CalculateMovementPaths(token, movementAllowanceDecis, flags)
     local movementToken = self:GetMovementToken(token)
 
@@ -3157,9 +3284,13 @@ function MonsterAI:CalculateMovementPaths(token, movementAllowanceDecis, flags)
         return {[{here.x, here.y}] = {loc = here, cost = 0}}
     end
 
-    local prof = ProfBegin("engine: CalculatePathfindingArea")
-    local paths = movementToken:CalculatePathfindingArea(movementAllowanceDecis, flags or {})
-    ProfEnd(prof)
+    --A shift never provokes, so only a walk's area is searched for routes
+    --around opportunity attacks.
+    local threat = nil
+    if not PathFlagsAreShift(flags) then
+        threat = self:OpportunityAttackThreat(token)
+    end
+    local paths = self:PathfindingArea(movementToken, movementAllowanceDecis, flags, threat)
 
     --Staying put is always a plan. The engine drops every square the full
     --creature cannot fit at, its own included, so a creature boxed in or left
@@ -3178,7 +3309,7 @@ function MonsterAI:CalculateMovementPaths(token, movementAllowanceDecis, flags)
     if not haveHere then
         paths[{here.x, here.y}] = {loc = here, cost = 0}
     end
-    prof = ProfBegin("path overlap filter")
+    local prof = ProfBegin("path overlap filter")
     local rejectedKeys = {}
     local numPaths = 0
     for key,pathInfo in pairs(paths) do
@@ -3232,15 +3363,15 @@ function MonsterAI:CalculateMovementPaths(token, movementAllowanceDecis, flags)
         end
     end
 
-    --Avoid Opportunity Attacks: mark what ending on each square provokes. While
-    --this creature's moves are limited to safe squares
+    --Avoid Opportunity Attacks: each square carries how many opportunity attacks
+    --the engine's best route there provokes (none for staying put). While this
+    --creature's moves are limited to safe squares
     --(ChooseAvoidingOpportunityAttacks), the squares that provoke are dropped.
-    local attackers = self:OpportunityAttackers(token)
-    if attackers ~= nil then
+    if threat ~= nil then
         local safeOnly = self:try_get("_tmp_oaSafeOnly") == token.charid
         local provokingKeys = {}
         for key,pathInfo in pairs(paths) do
-            pathInfo.provokes = self:OpportunityAttacksProvokedAt(token, pathInfo.loc, attackers)
+            pathInfo.provokes = pathInfo.provokes or 0
             if pathInfo.provokes > 0 then
                 provokingKeys[#provokingKeys+1] = key
             end
@@ -3669,7 +3800,46 @@ function MonsterAI:WaitForTurnStart(turnStart)
     return self:WaitForActivityReactions(turnStart.activityId)
 end
 
+--- Move options for a walk by a creature avoiding opportunity attacks: adds
+--- Move's avoidOpportunityAttacks, budgeted at what the planned route to loc
+--- costs (self.paths), so the creature walks a route as safe as the one it was
+--- planned with and never further than planned. A destination outside
+--- self.paths gets no budget: the engine then keeps to the shortest route's
+--- length. Straight-line and forced moves are left alone; the engine ignores it
+--- for a shift.
+--- @param token CharacterToken
+--- @param loc Loc
+--- @param options table|nil
+--- @return table|nil
+function MonsterAI:OpportunityAttackMoveOptions(token, loc, options)
+    if options ~= nil and (options.straightline or options.forced) then
+        return options
+    end
+    local threat = self:OpportunityAttackThreat(token)
+    if threat == nil then
+        return options
+    end
+
+    local budget = nil
+    for _,info in pairs(self:try_get("paths") or {}) do
+        local pathLoc = info.loc
+        if pathLoc.x == loc.x and pathLoc.y == loc.y and pathLoc.floor == loc.floor then
+            budget = info.cost
+            break
+        end
+    end
+
+    local result = {}
+    for key,value in pairs(options or {}) do
+        result[key] = value
+    end
+    result.avoidOpportunityAttacks = {attackers = threat.attackers, penalty = threat.penalty, budget = budget}
+    return result
+end
+
 function MonsterAI:MoveToken(token, loc, options, continueIfActorDies)
+    --before the memo is cleared: the threat is read from the planning answers.
+    options = self:OpportunityAttackMoveOptions(token, loc, options)
     --the board is about to change; forget planning answers (see PlanningMemo).
     self._tmp_planningMemo = nil
     local movementToken = self:GetMovementToken(token)
@@ -4754,13 +4924,52 @@ local function TurnStillCurrent(initiativeid)
     return q ~= nil and not q.hidden and q:CurrentInitiativeId() == initiativeid
 end
 
+--Once the fight is won or lost the turn stops where it is. Initiative is not
+--advanced, so if the win is withdrawn (a death trigger) the turn plays again.
+local g_abortOutcomeDecided = "the encounter's outcome is decided"
+
+--- True once the live encounter's outcome is decided (LiveEncounter:OutcomeDecided):
+--- awarded, or a victory announced and about to be. The AI then starts no turn,
+--- move or villain action.
+--- @return boolean
+function MonsterAI.EncounterOutcomeDecided()
+    local decided = false
+    pcall(function()
+        local q = dmhub.initiativeQueue
+        if q == nil or q.hidden then
+            return
+        end
+        local live = q:try_get("liveEncounter")
+        if type(live) == "table" then
+            decided = live:OutcomeDecided()
+        end
+    end)
+    return decided
+end
+
+--Stops the turn (sets _tmp_abortTurn) once the encounter's outcome is decided.
+---@return boolean
+function MonsterAI:StopForOutcome()
+    if not MonsterAI.EncounterOutcomeDecided() then
+        return false
+    end
+    if self:try_get("_tmp_abortTurn") == nil then
+        self._tmp_abortTurn = g_abortOutcomeDecided
+    end
+    return true
+end
+
 --Checked just before a chosen move executes. Choosing yields for a while, and
 --a hero who takes the turn meanwhile must stop the move, not watch it happen
 --on their turn (9RF3TMVV). Sets _tmp_abortTurn, so the turn pauses after.
+--A fight won meanwhile stops it too.
 ---@return boolean
 function MonsterAI:TurnTakenBeforeMove()
     local initiativeid = self:try_get("_tmp_turnInitiativeId")
-    if initiativeid == nil or TurnStillCurrent(initiativeid) then
+    if initiativeid == nil then
+        return false
+    end
+    if TurnStillCurrent(initiativeid) and not self:StopForOutcome() then
         return false
     end
     if self:try_get("_tmp_abortTurn") == nil then
@@ -4847,6 +5056,9 @@ function MonsterAI:PlayTurnCoroutine(initiativeid)
             end
             if not TurnStillCurrent(initiativeid) then
                 self._tmp_abortTurn = g_abortTurnTaken
+                break
+            end
+            if self:StopForOutcome() then
                 break
             end
             local token = tokens[i]
@@ -5013,6 +5225,7 @@ function MonsterAI:PlayTurnCoroutine(initiativeid)
                         if self:try_get("_tmp_abortTurn") == nil and not TurnStillCurrent(initiativeid) then
                             self._tmp_abortTurn = g_abortTurnTaken
                         end
+                        self:StopForOutcome()
                         if self:try_get("_tmp_abortTurn") ~= nil
                             or result == g_moveResultNone or result == g_moveResultUnsafe then
                             break
@@ -6001,6 +6214,7 @@ function MonsterAI:ExecuteVillainActionCandidate(candidate)
         plan = self.ScoringPlanLogName(candidate.scoringInfo),
         slot = candidate.slot,
     })
+    self:NarrateAndWait{actor = token, ability = ability, villain = true, title = PreviewName(token) .. ": " .. ability.name}
 
     --The banner plays on every screen. With dev:aicamera on, it is a big
     --moment each machine's camera follows by its player's choice.
@@ -6053,7 +6267,7 @@ function MonsterAI:HandleVillainActionWindow(context)
     if not self.active or context == nil or context.initiativeQueue ~= dmhub.initiativeQueue then
         return
     end
-    if CharacterResource.GetVillainActions() <= 0 then
+    if CharacterResource.GetVillainActions() <= 0 or MonsterAI.EncounterOutcomeDecided() then
         return
     end
 
@@ -6072,7 +6286,7 @@ function MonsterAI:HandleVillainActionWindow(context)
     -- End-turn triggers get a short grace period to start and finish before a
     -- villain action is scored in the same between-turn window.
     self:WaitForAbilityIdle()
-    if not self.active or CharacterResource.GetVillainActions() <= 0 then
+    if not self.active or CharacterResource.GetVillainActions() <= 0 or MonsterAI.EncounterOutcomeDecided() then
         return
     end
 
@@ -6312,8 +6526,12 @@ function MonsterAI:PlanningMemo()
             chargeRoutes = false,
             --"charid@loc" -> OpportunityAttackers' answer (false for none).
             opportunityAttackers = {},
+            --"charid@loc" -> OpportunityAttackThreat's answer (false for none).
+            opportunityAttackThreat = {},
             --charid -> true once a path search kept that holder on its post.
             holdActive = {},
+            --PathfindingArea's engine results, by creature, spot, allowance and flags.
+            pathfindingAreas = {},
         }
     end
     return self._tmp_planningMemo
@@ -6548,16 +6766,19 @@ function MonsterAI:FindValidTargetsOfStrike(token, ability, loc, range)
         filtersBySpot[spotKey] = filteredTokens
     end
 
-    --Line of sight from each square, shared by every ability planned there.
-    local sightByLoc = memo.lineOfSight[token]
+    --Line of sight from each square, shared by every ability and move planned
+    --there. Keyed by the square's string: each move's path search hands out new
+    --Loc objects for the same squares.
+    local sightByLoc = memo.lineOfSight[token.charid]
     if sightByLoc == nil then
         sightByLoc = {}
-        memo.lineOfSight[token] = sightByLoc
+        memo.lineOfSight[token.charid] = sightByLoc
     end
-    local sightFromLoc = sightByLoc[loc]
+    local locKey = loc.str
+    local sightFromLoc = sightByLoc[locKey]
     if sightFromLoc == nil then
         sightFromLoc = {}
-        sightByLoc[loc] = sightFromLoc
+        sightByLoc[locKey] = sightFromLoc
     end
 
     ProfCount("strike target evaluations (tile x enemy)", #filteredTokens)
@@ -6620,12 +6841,14 @@ function MonsterAI:FindValidTargetsOfStrike(token, ability, loc, range)
             end
 
             if inReach then
-                local los = sightFromLoc[enemy]
+                local los = sightFromLoc[enemy.charid]
                 if los == nil then
                     local losProf = ProfBegin("engine: GetLineOfSight")
                     los = token:GetLineOfSight(enemy, token.properties:GetPierceWalls())
                     ProfEnd(losProf)
-                    sightFromLoc[enemy] = los
+                    sightFromLoc[enemy.charid] = los
+                else
+                    ProfCount("line of sight memo hits")
                 end
                 if los > 0 then
 
@@ -8831,6 +9054,10 @@ function MonsterAI:FindAdvancePlan(token, paths)
         end
     end
     if not canMove then return nil end
+    --The searches below all start from where the mover stands, so they share one
+    --memoized move-cost function. It lives only for this call: nothing between
+    --the searches changes the board.
+    local pathCache = dmhub.CreateChargeRouteCache()
     local best = nil
     for _,enemy in ipairs(self.enemyTokens) do
         if self.TokenIsLiveCombatant(enemy) then
@@ -8845,11 +9072,10 @@ function MonsterAI:FindAdvancePlan(token, paths)
                     if x == -size or x == enemySize or y == -size or y == enemySize then
                         local goal = enemy.loc:dir(x, y)
                         if not self:MovementLocOverlapsCreature(token, goal) then
-                            local arrowProf = ProfBegin("engine: MarkMovementArrow")
-                            local preview = mover:MarkMovementArrow(goal, {})
-                            ProfEnd(arrowProf)
-                            ---@type LuaPath?
-                            local path = preview ~= nil and preview.path or nil
+                            --The path MarkMovementArrow(goal, {}) would draw, without drawing it.
+                            local pathProf = ProfBegin("engine: FindPreviewPath")
+                            local path = mover:FindPreviewPath(goal, pathCache)
+                            ProfEnd(pathProf)
                             local reachableGoal = false
                             if path ~= nil and path.destination.xyfloorOnly.str == goal.xyfloorOnly.str then
                                 self:ExecuteWithTheoreticalMovementLoc(token, path.destination, function()
@@ -9186,14 +9412,14 @@ function MonsterAI:FindHiddenReposition(token)
     local origin = mover.loc.xyfloorOnly.str
     local tries = 0
     local chosen = nil
+    --the routes all start where the mover stands, so they share move costs.
+    local pathCache = dmhub.CreateChargeRouteCache()
     for _,info in ipairs(candidates) do
         if Hidden(info.loc) then
             tries = tries + 1
-            local arrowProf = ProfBegin("engine: MarkMovementArrow")
-            local preview = mover:MarkMovementArrow(info.loc, {})
-            ProfEnd(arrowProf)
-            ---@type LuaPath?
-            local path = preview ~= nil and preview.path or nil
+            local pathProf = ProfBegin("engine: FindPreviewPath")
+            local path = mover:FindPreviewPath(info.loc, pathCache)
+            ProfEnd(pathProf)
             if path ~= nil and path.destination.xyfloorOnly.str == info.loc.xyfloorOnly.str then
                 local covered = true
                 for _,step in ipairs(path.steps) do
@@ -9343,12 +9569,12 @@ function MonsterAI:ExecuteReturnToHoldZone(token)
             byDistance[#byDistance+1] = {loc = loc, distance = mover.loc:DistanceInTiles(loc)}
         end
         table.sort(byDistance, function(a, b) return a.distance < b.distance end)
+        --the routes all start where the mover stands, so they share move costs.
+        local pathCache = dmhub.CreateChargeRouteCache()
         for i=1,math.min(6, #byDistance) do
             local goal = byDistance[i].loc
             if not self:MovementLocOverlapsCreature(token, goal) then
-                local preview = mover:MarkMovementArrow(goal, {})
-                ---@type LuaPath?
-                local path = preview ~= nil and preview.path or nil
+                local path = mover:FindPreviewPath(goal, pathCache)
                 if path ~= nil and path.destination.xyfloorOnly.str == goal.xyfloorOnly.str then
                     local dest = nil
                     for _,step in ipairs(path.steps) do
@@ -9439,13 +9665,11 @@ function MonsterAI:OpportunityAttacksAlongRoute(token, steps, enemies)
 end
 
 --The engine's route from where the mover stands (or is imagined to stand) to
---goal, as plain locs (the engine reuses its path object), or nil.
-local function RetreatRoute(mover, goal)
-    local arrowProf = ProfBegin("engine: MarkMovementArrow")
-    local preview = mover:MarkMovementArrow(goal, {})
-    ProfEnd(arrowProf)
-    ---@type LuaPath?
-    local path = preview ~= nil and preview.path or nil
+--goal, as plain locs, or nil. cache: the PlanRetreat call's LuaChargeRouteCache.
+local function RetreatRoute(mover, goal, cache)
+    local pathProf = ProfBegin("engine: FindPreviewPath")
+    local path = mover:FindPreviewPath(goal, cache)
+    ProfEnd(pathProf)
     if path == nil or path.destination.xyfloorOnly.str ~= goal.xyfloorOnly.str then
         return nil
     end
@@ -9533,6 +9757,9 @@ function MonsterAI:PlanRetreat(token)
     local dashArea = canDash and AreaBySquare(self:CalculateMovementPaths(token,
         (math.max(0, speed - moved) + speed)*10)) or nil
 
+    --Route searches share move costs by the spot they start from; nothing in
+    --this call changes the board.
+    local pathCache = dmhub.CreateChargeRouteCache()
     local best = nil
     local function Consider(option)
         if BetterRetreat(option, best) then
@@ -9542,7 +9769,7 @@ function MonsterAI:PlanRetreat(token)
 
     --walking, then dashing, from where it stands.
     for i=1,math.min(#goals, MonsterAI.retreatRouteTries) do
-        local steps = RetreatRoute(mover, goals[i].loc)
+        local steps = RetreatRoute(mover, goals[i].loc, pathCache)
         if steps ~= nil then
             local walkIndex, walkLoc = FurthestStepInArea(steps, walkArea)
             local walkSteps = {}
@@ -9594,7 +9821,7 @@ function MonsterAI:PlanRetreat(token)
                     self:ExecuteWithTheoreticalMovementLoc(token, loc, function()
                         local area = AreaBySquare(self:CalculateMovementPaths(token, speed*10))
                         for i=1,math.min(#goals, math.max(2, MonsterAI.retreatRouteTries//2)) do
-                            local steps = RetreatRoute(mover, goals[i].loc)
+                            local steps = RetreatRoute(mover, goals[i].loc, pathCache)
                             if steps ~= nil then
                                 local index = FurthestStepInArea(steps, area)
                                 local dashSteps = {}
@@ -9711,6 +9938,7 @@ function MonsterAI:ExecuteRetreat(token, shout)
     local combat = q ~= nil and tostring(q:try_get("guid")) or ""
     if shout and g_retreatAnnounced[token.charid] ~= combat then
         g_retreatAnnounced[token.charid] = combat
+        self:NarrateAndWait{actor = token, retreat = true, title = PreviewName(token) .. " retreats"}
         self:Speech(token, self:VoiceLines(token, "retreat", MonsterAI.retreatSpeech))
     end
 
@@ -9898,7 +10126,7 @@ function MonsterAI:BuildPlanPreview(token, abilities, plan, pickTargets)
     end
 
     local preview = {actor = token, actors = {token}, actorName = PreviewName(token),
-        ability = ability, moves = {}, attacks = {}, targets = {}}
+        ability = ability, moves = {}, attacks = {}, targets = {}, charging = chargeLoc ~= nil}
     if ability ~= nil then
         preview.variation = self:PreviewCastVariation(token, ability, targets, chargeLoc or planLoc or mover.loc)
     end
@@ -10139,6 +10367,13 @@ function MonsterAI:BuildSquadPreview(plans, advancers, ability)
         pcall(function() squadName = preview.actor.properties:MinionSquad() end)
     end
     preview.actorName = type(squadName) == "string" and squadName or (kind .. " squad")
+    --what narration matches on (MonsterAI:NarrateBeat).
+    preview.squad = true
+    for _,plan in ipairs(plans) do
+        if plan.option.charge ~= nil then
+            preview.charging = true
+        end
+    end
     if #plans == 0 then
         preview.title = string.format("%s squad advances", kind)
         preview.moveOnly = true
@@ -10379,11 +10614,114 @@ function MonsterAI:FrameBeat(preview)
     return true
 end
 
---- Whether a move should build its preview: to show it (PlanPreviewsOn) or
---- to frame it (dev:aicamera).
+--Narration sources ---------------------------------------------------------
+--Something outside the AI (Encounter of the Week's "## Narration:" sections)
+--can put read-aloud text up as each monster beat is about to play. A source is
+--  {active = fun(): boolean, beat = fun(ai, preview): number|nil}
+--active() says whether it has anything for this fight (asked often: keep it
+--cheap); beat() gets the beat about to play (a BuildPlanPreview table, with
+--`villain` / `retreat` set for those beats) and returns the server time its
+--narration finishes, or nil when it shows none. The AI waits for that before
+--the beat plays, with or without the preview pause.
+--(a plain assignment: reading an unset field of a game type raises.)
+MonsterAI.narrationSources = {}
+
+--- @param id string
+--- @param source {active: fun(): boolean, beat: fun(ai: MonsterAI, preview: table): number|nil}
+function MonsterAI.RegisterNarrationSource(id, source)
+    MonsterAI.narrationSources[id] = source
+end
+
+--- True when a narration source has something for this fight, so beats must
+--- be described (BeatPreviewsOn) even with previews off.
+--- @return boolean
+function MonsterAI.NarrationActive()
+    for _,source in pairs(MonsterAI.narrationSources) do
+        local ok, active = pcall(source.active)
+        if ok and active == true then
+            return true
+        end
+    end
+    return false
+end
+
+--- Offer a beat to every narration source. Returns the latest server time a
+--- narration it started finishes, or nil. A beat the players cannot see (its
+--- actor is hidden from them) is narrated by nobody.
+--- @param preview nil|table
+--- @return number|nil
+function MonsterAI:NarrateBeat(preview)
+    if preview == nil or preview.actor == nil or HiddenFromPlayers(preview.actor) then
+        return nil
+    end
+    local endsAt = nil
+    for id,source in pairs(MonsterAI.narrationSources) do
+        local ok, result = pcall(source.beat, self, preview)
+        if not ok then
+            print("MonsterAI:: narration source failed:", id, result)
+        elseif type(result) == "number" and (endsAt == nil or result > endsAt) then
+            endsAt = result
+        end
+    end
+    if endsAt ~= nil then
+        self:LogDecision("NARRATION", {
+            actor = self.TokenLogName(preview.actor),
+            plan = preview.title,
+            duration = endsAt - dmhub.serverTime,
+        })
+    end
+    return endsAt
+end
+
+--- Wait until the server time `endsAt` (a narration finishing), at most 30s,
+--- or until the AI stops.
+--- @param endsAt number|nil
+function MonsterAI:WaitForNarration(endsAt)
+    if endsAt == nil then
+        return
+    end
+    local giveUpAt = dmhub.Time() + 30
+    while dmhub.serverTime < endsAt and dmhub.Time() < giveUpAt do
+        if mod.unloaded or not MonsterAI.active then
+            return
+        end
+        coroutine.yield(0.1)
+    end
+end
+
+--- Narrate a beat that shows no preview card (a villain action, a creature
+--- starting to retreat) and wait for the narration to finish.
+--- @param preview table {actor, actors, ability, villain, retreat}
+function MonsterAI:NarrateAndWait(preview)
+    if not MonsterAI.NarrationActive() then
+        return
+    end
+    preview.actors = preview.actors or {preview.actor}
+    preview.moves = preview.moves or {}
+    preview.attacks = preview.attacks or {}
+    preview.targets = preview.targets or {}
+    self:WaitForNarration(self:NarrateBeat(preview))
+end
+
+--- Whether a move should build its preview: to show it (PlanPreviewsOn), to
+--- frame it (dev:aicamera), or to narrate it (NarrationActive).
 --- @return boolean
 function MonsterAI.BeatPreviewsOn()
-    return MonsterAI.PlanPreviewsOn() or MonsterAI.CameraFixesOn()
+    return MonsterAI.PlanPreviewsOn() or MonsterAI.CameraFixesOn() or MonsterAI.NarrationActive()
+end
+
+--- Narrate `preview` (NarrateBeat), show it to the table and wait until
+--- someone presses Proceed (ShowPlanPreviewAndWait), then wait for the
+--- narration to finish. Returns false when the turn was stopped meanwhile.
+--- @param preview nil|table see BuildPlanPreview
+--- @return boolean
+function MonsterAI:AwaitPlanPreview(preview)
+    local narrationEndsAt = self:NarrateBeat(preview)
+    local proceed = self:ShowPlanPreviewAndWait(preview)
+    if proceed then
+        self:WaitForNarration(narrationEndsAt)
+    end
+    return proceed
 end
 
 --- Show `preview` to the table and wait until someone presses Proceed.
@@ -10393,7 +10731,7 @@ end
 --- turn is then marked aborted so it ends without advancing initiative.
 --- @param preview nil|table see BuildPlanPreview
 --- @return boolean
-function MonsterAI:AwaitPlanPreview(preview)
+function MonsterAI:ShowPlanPreviewAndWait(preview)
     if preview ~= nil and MonsterAI.CameraFixesOn() then
         self:FrameBeat(preview)
     end
@@ -10866,12 +11204,23 @@ function MonsterAI:FindAndExecuteMove()
         return bestScore, bestMove, synthesizedMove
     end
 
+    --Score twice (safe squares, then all) only when some square of the movement
+    --area cannot be reached without provoking; otherwise every plan is safe.
     local bestScore, bestMove, synthesizedMove
-    local attackers = self:OpportunityAttackers(token)
-    if attackers == nil then
-        bestScore, bestMove, synthesizedMove = ScoreMoves()
+    local threat = self:OpportunityAttackThreat(token)
+    local anyProvokes = false
+    if threat ~= nil then
+        for _,info in pairs(self.paths or {}) do
+            if (info.provokes or 0) > 0 then
+                anyProvokes = true
+                break
+            end
+        end
+    end
+    if threat ~= nil and anyProvokes then
+        bestScore, bestMove, synthesizedMove = self:ChooseAvoidingOpportunityAttacks(token, threat.attackers, ScoreMoves)
     else
-        bestScore, bestMove, synthesizedMove = self:ChooseAvoidingOpportunityAttacks(token, attackers, ScoreMoves)
+        bestScore, bestMove, synthesizedMove = ScoreMoves()
     end
     if synthesizedMove ~= nil and synthesizedMove.score > bestScore.score then
         local moveid = SynthesizedMoveId(synthesizedMove.ability)
