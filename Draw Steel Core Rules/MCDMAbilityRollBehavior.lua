@@ -73,6 +73,25 @@ ActivatedAbilityPowerRollBehavior = RegisterGameType("ActivatedAbilityPowerRollB
 --including its trailing whitespace.
 local g_tierDamageTypes = "([a-zA-Z]+(?:(?:,\\s*[a-zA-Z]+)*,?\\s+or\\s+[a-zA-Z]+)?\\s+)?"
 
+--Any number of extra dice terms ("+ 2d6 + 9d6 "), each with its trailing space.
+local g_tierDiceTerms = "(?:\\+\\s*\\d+d\\d+\\s+)*"
+
+--The rest of a tier's damage after its first term: any further dice terms
+--("+ 9d6"), the optional damage type, then "damage".
+local g_tierDamageTail = "\\s+" .. g_tierDiceTerms .. g_tierDamageTypes .. "damage"
+
+--A flat number, in the named group "damage". The lookbehind stops a die size (the
+--6 of 9d6) being read as the number.
+local g_tierFlatNumber = "(?<![\\dd])(?<damage>\\d+)"
+
+--A tier's flat damage number: 20 in "20 + 9d6 fire damage".
+--Other files use it through RollPropertiesPowerTable.MatchFlatDamage.
+local g_tierFlatDamage = g_tierFlatNumber .. g_tierDamageTail
+
+--The first dice term of a tier, in the named group "dice": 9d6 in "9d6 damage".
+--Other files use it through RollPropertiesPowerTable.MatchDiceOnlyDamage.
+local g_tierDiceDamage = "(?<![\\dd])(?<dice>\\d+d\\d+)" .. g_tierDamageTail
+
 ActivatedAbilityPowerRollBehavior.summary = 'Roll on Power Table'
 ActivatedAbilityPowerRollBehavior.rule = ''
 
@@ -563,6 +582,251 @@ function RollUtils.EffectiveRollForTarget(rollResult, target)
     rollInfo.nottierthree = rollInfo.nottierthree or target.nottierthree or nil
 
     return rollInfo
+end
+
+--- Copy each target's live surge count into the roll's own target rows
+--- (rollProperties.multitargets), adding a row for a target that has none yet.
+--- The "surges" roll requirement (CharacterModifier:CheckRollRequirement) reads
+--- those rows, but the roll dialogs rewrite them only once every target has been
+--- recalculated. Call this before that check, or a surge click is judged on the old count.
+--- @param rollProperties RollProperties
+--- @param multitargets table[] the roll dialog's target rows ({token, surges, ...})
+function RollUtils.SyncMultitargetSurges(rollProperties, multitargets)
+    local rows = rollProperties:try_get("multitargets", {})
+    rollProperties.multitargets = rows
+
+    --a creature targeted twice has two rows; both get the higher of its two surge counts.
+    local surgesByTokenId = {}
+    for _, target in ipairs(multitargets) do
+        local tokenid = target.token.charid
+        surgesByTokenId[tokenid] = math.max(surgesByTokenId[tokenid] or 0, target.surges or 0)
+    end
+    local hasRow = {}
+    for _, row in ipairs(rows) do
+        if row.tokenid ~= nil then
+            --a creature no longer targeted (a trigger redirected the strike) keeps its row
+            --until the dialog next rebuilds every target's row, but its surges no longer count.
+            row.surges = surgesByTokenId[row.tokenid] or 0
+            hasRow[row.tokenid] = true
+        end
+    end
+    for tokenid, surges in pairs(surgesByTokenId) do
+        if not hasRow[tokenid] then
+            rows[#rows + 1] = { tokenid = tokenid, surges = surges }
+        end
+    end
+end
+
+--Conditional cost discounts: roll modifiers that lower the cost only when the
+--roll meets a requirement, such as the Shadow's "1 less Insight with an edge".
+
+--Steps that may run before the power roll without committing the cast to paying.
+local g_stepsThatDoNotCommit = {
+    ActivatedAbilityRememberBehavior = true,
+}
+
+--- True when nothing that commits the cast to paying runs before this ability's own
+--- power roll, so the roll card can still cancel the cast for free.
+--- A roll whose filterTarget starts with "0" is display-only and never rolls.
+--- @return boolean
+function ActivatedAbility:PowerRollPrecedesPayment()
+    for _,behavior in ipairs(self.behaviors or {}) do
+        local typeName = behavior.typeName
+        if typeName == "ActivatedAbilityPowerRollBehavior" then
+            local filter = trim(tostring(behavior:try_get("filterTarget", "")))
+            if filter ~= "0" and string.find(filter, "^0[%s{]") == nil then
+                return true
+            end
+        elseif not g_stepsThatDoNotCommit[typeName] then
+            return false
+        end
+    end
+    return false
+end
+
+--- The discounts the caster's roll modifiers could give this ability once its roll
+--- meets their requirement (e.g. an edge). Target-dependent conditions are left out:
+--- there is no target yet when the action bar asks.
+--- @param casterToken CharacterToken
+--- @return nil|{cost: number, names: string[], requirements: string[], guids: string[]} the cheapest heroic cost, and the names, rollRequirement ids and guids of the modifiers giving it
+function ActivatedAbility:ConditionalRollDiscount(casterToken)
+    local creature = casterToken ~= nil and casterToken.properties or nil
+    if creature == nil or self.resourceCost ~= CharacterResource.heroicResourceId or not self:PowerRollPrecedesPayment() then
+        return nil
+    end
+
+    local best = nil
+    local nullTarget = {lookupSymbols = {}}
+    for _,context in ipairs(creature:GetActiveModifiers()) do
+        local modifier = context.mod
+        if modifier ~= nil and modifier:try_get("behavior") == "power" and modifier:try_get("overrideCost", false)
+                and modifier:try_get("rollRequirement", "none") ~= "none" then
+            local condition = modifier:try_get("activationCondition", false)
+            if not (type(condition) == "string" and string.find(condition:lower(), "target") ~= nil) then
+                local rollOptions = { ability = self, caster = creature, target = nullTarget }
+                local hint = nil
+                if modifier:ShouldShowInPowerRollDialog(context, creature, "ability_power_roll", rollOptions) then
+                    hint = modifier:HintModifyPowerRolls(context, creature, "ability_power_roll", rollOptions)
+                end
+                if hint ~= nil and hint.result then
+                    --Same symbols as when the cast pays, so the bar and the payment agree on the cost.
+                    modifier:InstallSymbolsFromContext(context)
+                    local symbols = { ability = self, mode = 1, charges = 1 }
+                    modifier:AppendSymbols(symbols)
+                    local cost = tonumber(ExecuteGoblinScript(modifier:try_get("resourceCostAmount", "1"), creature:LookupSymbol(symbols), 0, "Conditional cost discount"))
+                    if cost ~= nil then
+                        local requirement = modifier:try_get("rollRequirement", "none")
+                        local guid = modifier:try_get("guid", "")
+                        if best == nil or cost < best.cost then
+                            best = { cost = cost, names = { modifier.name }, requirements = { requirement }, guids = { guid } }
+                        elseif cost == best.cost then
+                            best.names[#best.names+1] = modifier.name
+                            best.requirements[#best.requirements+1] = requirement
+                            best.guids[#best.guids+1] = guid
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return best
+end
+
+--A heroic cost the creature can't pay counts as affordable when a roll discount
+--(e.g. an edge) would cover it. If the roll earns the discount, the discounted cost
+--replaces this line when the cast pays; if it doesn't, the full cost is charged
+--(RollUtils.ChargeFullCostIfDiscountUnused).
+local g_getCostBeforeConditionalDiscount = ActivatedAbility.GetCost
+function ActivatedAbility:GetCost(casterToken, options)
+    local result = g_getCostBeforeConditionalDiscount(self, casterToken, options)
+    if result.canAfford or result.cannotMove or result.outOfAmmo or casterToken == nil or casterToken.properties == nil then
+        return result
+    end
+
+    local heroicEntry = nil
+    for _,entry in ipairs(result.details or {}) do
+        if entry.cost == CharacterResource.heroicResourceId and not entry.canAfford then
+            heroicEntry = entry
+        elseif not entry.canAfford then
+            --something else (an action, a use limit) is unaffordable too.
+            return result
+        end
+    end
+    if heroicEntry == nil then
+        return result
+    end
+
+    local discount = self:ConditionalRollDiscount(casterToken)
+    if discount == nil or discount.cost >= (tonumber(heroicEntry.quantity) or 0) then
+        return result
+    end
+
+    local discounted = DeepCopy(self)
+    discounted.resourceNumber = discount.cost
+    local discountedCost = g_getCostBeforeConditionalDiscount(discounted, casterToken, options)
+    if not discountedCost.canAfford then
+        return result
+    end
+
+    heroicEntry.canAfford = true
+    heroicEntry.conditionalQuantity = discount.cost
+    --What the full cost would pay. Charged only if the roll never earns the discount.
+    heroicEntry.conditionalFullPayment = DeepCopy(heroicEntry.expendedOptions or {})
+    result.canAfford = true
+    result.conditionalDiscount = {
+        cost = tonumber(heroicEntry.quantity) or 0,
+        discountedCost = discount.cost,
+        names = discount.names,
+        requirements = discount.requirements,
+        guids = discount.guids,
+    }
+    return result
+end
+
+--- Call just before a cast pays. A heroic line still marked conditionalFullPayment means
+--- nothing re-priced it: the roll never earned the discount that let the cast start, so
+--- the full cost is charged after all. Paying more than the creature has stops at 0
+--- (CharacterResource:ClampQuantity). Returns the cost to pay instead, or nil when
+--- there is no such line.
+--- @param cost table a GetCost result
+--- @return nil|table
+function RollUtils.ChargeFullCostIfDiscountUnused(cost)
+    local marked = false
+    for _,entry in ipairs(cost.details or {}) do
+        if entry.conditionalFullPayment ~= nil then
+            marked = true
+            break
+        end
+    end
+    if not marked then
+        return nil
+    end
+
+    local result = table.shallow_copy(cost)
+    result.details = {}
+    for _,entry in ipairs(cost.details or {}) do
+        if entry.conditionalFullPayment ~= nil then
+            local full = table.shallow_copy(entry)
+            full.paymentOptions = DeepCopy(entry.conditionalFullPayment)
+            full.conditionalFullPayment = nil
+            entry = full
+        end
+        result.details[#result.details+1] = entry
+    end
+    result.conditionalDiscount = nil
+    return result
+end
+
+--- CommitToPaying for a power roll cast. The cost is paid when the cast finishes, from
+--- options.costOverride, so this swaps in the full cost when the roll never earned the
+--- discount that let the cast start (RollUtils.ChargeFullCostIfDiscountUnused).
+--- @param ability ActivatedAbility
+--- @param casterToken CharacterToken
+--- @param options table the cast's options
+local function CommitToPayingPowerRoll(ability, casterToken, options)
+    if not options.alreadyPaid then
+        local cost = options.costOverride or ability:GetCost(casterToken, ActivatedAbility.PaymentCostOptions(options))
+        local full = RollUtils.ChargeFullCostIfDiscountUnused(cost)
+        if full ~= nil then
+            options.costOverride = full
+        end
+    end
+    ability:CommitToPaying(casterToken, options)
+end
+
+--How each roll requirement reads after "or 4 ..." in the roll card's explanation.
+local g_rollRequirementPhrases = {
+    edge = "with an edge",
+    doubleedge = "with a double edge",
+    bane = "with a bane",
+    doublebane = "with a double bane",
+    nobane = "without a bane",
+    noedge = "without an edge",
+    surges = "with a surge",
+    skilled = "when skilled",
+    unskilled = "when unskilled",
+}
+
+--- The roll card's explanation for a cast held until its conditional discount applies,
+--- e.g. "You have 4 Insight. Coup de Grace costs 5, or 4 with an edge."
+--- @param ability ActivatedAbility
+--- @param caster creature
+--- @param conditional {cost: number, discountedCost: number, names: string[], requirements: string[]}
+--- @return string
+function RollUtils.ConditionalDiscountExplanation(ability, caster, conditional)
+    local phrases = {}
+    local seen = {}
+    for i,requirement in ipairs(conditional.requirements or {}) do
+        local phrase = g_rollRequirementPhrases[requirement] or string.format("with %s", conditional.names[i] or "a discount")
+        if not seen[phrase] then
+            seen[phrase] = true
+            phrases[#phrases+1] = phrase
+        end
+    end
+    local resourceName = caster:GetHeroicResourceName()
+    local available = tonumber(caster:GetHeroicOrMaliceResourcesAvailableToSpend()) or 0
+    return string.format("You have %d %s. %s costs %d, or %d %s.", available, resourceName, ability.name,
+        conditional.cost, conditional.discountedCost, table.concat(phrases, " or "))
 end
 
 -- Local alias so existing call sites in this file keep working.
@@ -2192,7 +2456,35 @@ function ActivatedAbilityPowerRollBehavior:Cast(ability, casterToken, targets, o
     if not dialog.valid then
         return
     end
+
+    --The caster can only afford this cast if a roll modifier's discount (e.g. an edge)
+    --applies. Under strict resources the roll card holds the roll, offering Cancel
+    --instead, until it does. Otherwise it shows the same explanation as a warning and
+    --lets them roll; without the discount the full cost is charged (CommitToPayingPowerRoll).
+    local requireCostDiscount = nil
+    local costDiscountWarning = nil
+    local requireCostDiscountGuids = nil
+    if not options.pay and followUpDice == nil then
+        --The action bar hands its GetCost result in as costOverride; Lua casts have none.
+        local cost = options.costOverride or ability:GetCost(casterToken, {mode = options.symbols ~= nil and options.symbols.mode or 1})
+        local conditional = cost.conditionalDiscount
+        if conditional ~= nil then
+            local explanation = RollUtils.ConditionalDiscountExplanation(ability, caster, conditional)
+            if StrictActionEconomyEnforced() then
+                requireCostDiscount = explanation
+            else
+                costDiscountWarning = explanation
+            end
+            requireCostDiscountGuids = conditional.guids
+        end
+    end
+
     rollKey = dialog.data.ShowDialog{
+        requireCostDiscount = requireCostDiscount,
+        costDiscountWarning = costDiscountWarning,
+        --Only these modifiers release the hold or clear the warning: another cost change
+        --the roll used (Hexed by the Jade Hand's +2) must not let an unaffordable cast roll.
+        requireCostDiscountGuids = requireCostDiscountGuids,
         description = ability.name .. cond(followUpDice ~= nil, ": Power Roll (same dice)", ": Power Roll"),
         title = ability.name,
         type = "ability_power_roll",
@@ -2509,13 +2801,31 @@ function ActivatedAbilityPowerRollBehavior:Cast(ability, casterToken, targets, o
         }
     end
 
-    --Allow modifiers to modify the casting of the power roll.
-    --Limited to cost changes
-    for _, mod in ipairs(modifiersApplied or {}) do
-        mod.modifier:ModifyPowerRollCasting(mod.context, caster, ability, options)
+    --Let modifiers change what this cast costs, such as the Shadow's Insight discount.
+    --Only modifiers the roll actually used on some target count: one the player
+    --unticked, or one whose requirement failed (the discount needs an edge), does not.
+    local usedModifierGuids = {}
+    local usedRows = m_rollInfo ~= nil and m_rollInfo.properties ~= nil and m_rollInfo.properties:try_get("multitargets") or nil
+    for _, row in ipairs(usedRows or {}) do
+        for _, usedMod in ipairs(row.modifiersUsed or {}) do
+            local guid = usedMod:try_get("guid")
+            if guid ~= nil then
+                usedModifierGuids[guid] = true
+            end
+        end
+    end
+    for _, row in ipairs(multitargets or {}) do
+        for _, mod in ipairs(row.modifiers or {}) do
+            local guid = mod.modifier:try_get("guid")
+            if guid ~= nil and usedModifierGuids[guid] then
+                --once per modifier, however many targets used it.
+                usedModifierGuids[guid] = nil
+                mod.modifier:ModifyPowerRollCasting(mod.context, caster, ability, options)
+            end
+        end
     end
 
-    ability:CommitToPaying(casterToken, options)
+    CommitToPayingPowerRoll(ability, casterToken, options)
 
     if ability.keywords["Strike"] then
         --trigger the attack trigger when attacking.
@@ -3564,15 +3874,33 @@ end
 --- @return table<string, number>
 function RollPropertiesPowerTable.DamageByType(tier)
     local result = {}
-    --the optional dice part keeps "3 + 1d6 damage" reading as 3, as ModifyDamage does.
-    for _, match in ipairs(regex.MatchAll(tier or "", "(\\d+)\\s+(?:\\+\\s*\\d+d\\d+\\s+)?" .. g_tierDamageTypes .. "damage")) do
-        local typeName = string.lower(trim(match[3] or ""))
+    --MatchAll numbers named groups after unnamed ones: [2] is the damage type
+    --(from g_tierDamageTypes) and [3] the "damage" number.
+    for _, match in ipairs(regex.MatchAll(tier or "", g_tierFlatDamage)) do
+        local typeName = string.lower(trim(match[2] or ""))
         if typeName == "" then
             typeName = "untyped"
         end
-        result[typeName] = (result[typeName] or 0) + (tonumber(match[2]) or 0)
+        result[typeName] = (result[typeName] or 0) + (tonumber(match[3]) or 0)
     end
     return result
+end
+
+--- Finds a tier's flat damage number: 20 in "20 + 9d6 fire damage". Dice terms and a
+--- damage type may sit between the number and "damage"; a die size is never taken as
+--- the number, so a bonus added to it can't turn 9d6 into 9d9.
+--- @param tier string
+--- @return nil|table<string, string|{value: string, index: integer, length: integer}> match match.damage is the number's value, index and length; nil when the tier has no flat damage
+function RollPropertiesPowerTable.MatchFlatDamage(tier)
+    return regex.MatchGroups(tier, g_tierFlatDamage, {indexes = true})
+end
+
+--- Finds the first dice term of a tier's damage: 9d6 in "9d6 fire damage". It also
+--- matches "20 + 9d6 damage", so call it only when MatchFlatDamage finds nothing.
+--- @param tier string
+--- @return nil|table<string, string|{value: string, index: integer, length: integer}> match match.dice is the dice term's value, index and length; nil when the tier has no dice damage
+function RollPropertiesPowerTable.MatchDiceOnlyDamage(tier)
+    return regex.MatchGroups(tier, g_tierDiceDamage, {indexes = true})
 end
 
 function RollPropertiesPowerTable:HasForcedMovement()
@@ -3639,7 +3967,7 @@ function RollPropertiesPowerTable:ModifyDamage(damage)
 
     for i,tier in ipairs(self.tiers) do
         --account for damage dice possibility as well as damage type.
-        local match = regex.MatchGroups(tier, "(?<damage>\\d+)\\s+(\\+\\s*\\d+d\\d+\\s+)?" .. g_tierDamageTypes .. "damage", {indexes = true})
+        local match = RollPropertiesPowerTable.MatchFlatDamage(tier)
         if match ~= nil then
             local index = match.damage.index
             local length = match.damage.length
@@ -3667,8 +3995,9 @@ function RollPropertiesPowerTable:ModifyDamageWithType(damage, damageType)
     damageType = damageType or "untyped"
     
     for i, tier in ipairs(self.tiers) do
-        -- First, try to find existing damage of the same type and add to it
-        local pattern = "(?<damage>\\d+)\\s+" .. damageType .. "\\s+damage"
+        -- Find existing damage of this type and add to it. Dice terms are skipped and a die
+        -- size never counts, so "20 + 9d6 fire damage" adds to the 20, not the 6 of 9d6.
+        local pattern = g_tierFlatNumber .. "\\s+" .. g_tierDiceTerms .. damageType .. "\\s+damage"
         local match = regex.MatchGroups(tier, pattern, {indexes = true})
         
         if match ~= nil then
@@ -3704,7 +4033,7 @@ end
 --regex rewrite in ModifyDamage but for one tier (so per-tier deltas can differ).
 --Returns the tier unchanged if it contains no damage number.
 local function AddDamageToTierText(tier, amount)
-    local match = regex.MatchGroups(tier, "(?<damage>\\d+)\\s+(\\+\\s*\\d+d\\d+\\s+)?" .. g_tierDamageTypes .. "damage", {indexes = true})
+    local match = RollPropertiesPowerTable.MatchFlatDamage(tier)
     if match == nil then
         return tier
     end
@@ -4607,7 +4936,7 @@ function ActivatedAbilityPowerRollBehavior:CastResistance(ability, casterToken, 
         return
     end
 
-    ability:CommitToPaying(casterToken, options)
+    CommitToPayingPowerRoll(ability, casterToken, options)
 
     for i,target in ipairs(targets) do
         if target.token ~= nil then
@@ -4667,7 +4996,7 @@ function ActivatedAbilityPowerRollBehavior:CastCustom(ability, casterToken, targ
         return
     end
 
-    ability:CommitToPaying(casterToken, options)
+    CommitToPayingPowerRoll(ability, casterToken, options)
 
     for i,target in ipairs(targets) do
         if target.token ~= nil then

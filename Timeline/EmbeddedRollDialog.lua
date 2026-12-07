@@ -1636,6 +1636,11 @@ function GameHud.CreateEmbeddedRollDialog()
     local rollDiceButton
     local rollAllPromptsCheck
 
+    --Holds a roll whose cast the caster can only pay with a conditional discount
+    --(options.requireCostDiscount), or warns about it when not bound by strict resources
+    --(options.costDiscountWarning). Its functions are set once the roll button exists.
+    local m_costGate = { blocked = false, warning = false, shown = false, lastDisallowed = nil, Recompute = nil, Show = nil, DiscountUsed = nil }
+
     --The roller asked for "Roll all prompts" (see rollAllPromptsCheck): tell
     --the request listener so its remaining prompts for this request follow suit.
     local NotifyRollAllPrompts = function()
@@ -2398,6 +2403,12 @@ function GameHud.CreateEmbeddedRollDialog()
 
         rollDiceButton:SetClass("hidden", rollDisallowed ~= nil)
 
+        --The lines above reset the button and message; put a held roll's Cancel back.
+        m_costGate.lastDisallowed = rollDisallowed
+        if m_costGate.Show ~= nil then
+            m_costGate.Show()
+        end
+
         local rollInfo = dmhub.ParseRoll(roll, creature)
 
         local newText = PreserveRollFlags(dmhub.RollToString(rollInfo))
@@ -2422,13 +2433,22 @@ function GameHud.CreateEmbeddedRollDialog()
         end
 
         if rollProperties ~= nil then
+            --The "surges" requirement reads the roll's target rows, which are rebuilt only at
+            --the end of a full target pass. Copy the live surge counts in first, or a surge
+            --click (or the surge reset) is judged on the old count.
+            if m_multitargets ~= nil then
+                RollUtils.SyncMultitargetSurges(rollProperties, m_multitargets)
+            end
+
             -- Check for roll requirements and update modifiers that fail
             resultPanel:FireEventTree("prepareBeforeRollProperties", rollInfo, enabledModifiers, rollProperties)
 
-            --The check may have turned on or off a modifier whose own edge/bane the text
-            --above already counted (e.g. Convocation of Quartz's "bane unless it already
-            --has one"). Build the text again; that check ignores its own bane, so it is stable.
-            if not requirementPass and CharacterModifier.RollRequirementChangedRollText(enabledModifiers, GetEnabledModifiers()) then
+            --The check may have turned a modifier on or off after the text and the active
+            --list above were built (a surge now meets "surges deal fire damage"). Build them
+            --again, once only, so modifiers that switch each other on and off cannot loop.
+            if not requirementPass and CharacterModifier.RollRequirementChangedModifiers(enabledModifiers, GetEnabledModifiers()) then
+                --Modifiers that remove the edge or bane they need go back on first, so the rebuild keeps their effect.
+                CharacterModifier.KeepSelfJudgingModifiersOn(enabledModifiers)
                 return CalculateRollText(calculationOptions, true)
             end
 
@@ -5966,6 +5986,10 @@ function GameHud.CreateEmbeddedRollDialog()
         fontSize = 22,
         events = {
             press = function(element)
+                if m_costGate.blocked then
+                    resultPanel.data.Cancel()
+                    return
+                end
                 if string.find(rollInput.text, "d") ~= nil then
                     dice.Click()
                 else
@@ -5978,6 +6002,61 @@ function GameHud.CreateEmbeddedRollDialog()
             end,
         }
     }
+
+    --Puts the held-roll state on screen: Cancel and the explanation while blocked,
+    --the normal Roll Dice (or the existing roll-disabled message) once it isn't.
+    m_costGate.Show = function()
+        if m_costGate.blocked then
+            m_costGate.shown = true
+            rollDiceButton.text = "Cancel"
+            rollDiceButton:SetClass("hidden", false)
+            rollDisabledLabel.text = m_options.requireCostDiscount
+            rollDisabledLabel:SetClass("collapsed-anim", false)
+        elseif m_costGate.warning then
+            --Not bound by strict resources: Roll Dice stays, and the explanation shows as a
+            --warning. A roll-disabled message, if any, takes the label instead.
+            m_costGate.shown = true
+            rollDiceButton.text = "Roll Dice"
+            rollDiceButton:SetClass("hidden", m_costGate.lastDisallowed ~= nil)
+            rollDisabledLabel.text = m_costGate.lastDisallowed or m_options.costDiscountWarning
+            rollDisabledLabel:SetClass("collapsed-anim", false)
+        elseif m_costGate.shown then
+            m_costGate.shown = false
+            rollDiceButton.text = "Roll Dice"
+            rollDiceButton:SetClass("hidden", m_costGate.lastDisallowed ~= nil)
+            rollDisabledLabel:SetClass("collapsed-anim", m_costGate.lastDisallowed == nil)
+            if m_costGate.lastDisallowed ~= nil then
+                rollDisabledLabel.text = m_costGate.lastDisallowed
+            end
+        end
+    end
+
+    --True once some target's "modifiers used" list (the lists the cast pays from)
+    --holds one of the discounts this cast is waiting for.
+    m_costGate.DiscountUsed = function()
+        local wanted = {}
+        for _, guid in ipairs(m_options.requireCostDiscountGuids or {}) do
+            wanted[guid] = true
+        end
+        for _, target in ipairs(m_multitargets or {}) do
+            for _, usedModifier in ipairs(target.modifiersUsed or {}) do
+                if wanted[usedModifier:try_get("guid", "")] then
+                    return true
+                end
+            end
+        end
+        return false
+    end
+
+    --Decides whether the roll is held (or warned about), so it goes ahead freely exactly
+    --when the discount will be charged. Once the dice are thrown neither applies.
+    m_costGate.Recompute = function()
+        local rolled = resultPanel:HasClass("rolling") or resultPanel:HasClass("finishedRolling")
+        local waiting = m_options ~= nil and not rolled and not m_costGate.DiscountUsed()
+        m_costGate.blocked = waiting and m_options.requireCostDiscount ~= nil
+        m_costGate.warning = waiting and not m_costGate.blocked and m_options.costDiscountWarning ~= nil
+        m_costGate.Show()
+    end
 
     --Cancel button removed: cancelling is now done via the close (X) button in
     --the top-right of the ability card. ESC still cancels via resultPanel's own
@@ -6819,6 +6898,11 @@ function GameHud.CreateEmbeddedRollDialog()
 
         resultPanel:FireEventTree("recalculatedMultiTargets", m_multitargets, rollProperties)
 
+        --Every target's used modifiers are now current: settle Roll Dice / Cancel.
+        if m_costGate.Recompute ~= nil then
+            m_costGate.Recompute()
+        end
+
         -- Now that every target's rollProperties/boons/banes have been updated
         -- for the current modifier set, refresh all targeting-ray labels using
         -- the fresh per-target data. Individual UpdateCurrentTargetArrowLabel
@@ -6989,7 +7073,8 @@ function GameHud.CreateEmbeddedRollDialog()
 
             local rowIndex = i
             local rowPanel = gui.TableRow{
-                --Click to override result post-roll; no-op before roll completes.
+                --Click to override the result; OverrideToRow ignores it until the
+                --table is "selectable".
                 press = function(element)
                     if OverrideToRow ~= nil then
                         OverrideToRow(rowIndex)
@@ -7056,9 +7141,9 @@ function GameHud.CreateEmbeddedRollDialog()
                 brightness = 3,
                 transitionTime = 1,
             },
-            --Hover outline once "rollComplete" is set, to advertise override.
+            --Hover outline while the table is "selectable", to advertise override.
             {
-                selectors = { "row", "parent:rollComplete", "hover", "~highlighted" },
+                selectors = { "row", "parent:selectable", "hover", "~highlighted" },
                 borderWidth = 1,
                 borderColor = "@accent",
             },
@@ -7240,11 +7325,23 @@ function GameHud.CreateEmbeddedRollDialog()
             resultPanel:SetClass("hidden", true)
             OnHideTable()
         end
+
+        --AI-driven (see ShowTableDialog): accept the result once players have seen it.
+        if m_tableRoll_state.aiDriven then
+            local proceed = m_tableRoll_proceedButton
+            local onclick = proceed.data.onclick
+            dmhub.Schedule(1.0, function()
+                if proceed.valid and proceed.data.onclick == onclick then
+                    proceed:FireEvent("press")
+                end
+            end)
+        end
     end
 
-    --Override the rolled result to point at a different row. No-op until the
-    --original roll has completed. Mirrors the power-roll tier override.
+    --Override the rolled result to point at a different row. Like the power-roll
+    --tier override, one "selectable" class both shows the hover and allows the click.
     OverrideToRow = function(rowIndex)
+        if not m_tableRoll_table:HasClass("selectable") then return end
         local last = m_tableRoll_state.lastRollInfo
         local t = m_tableRoll_state.table
         if last == nil or t == nil then return end
@@ -7747,9 +7844,10 @@ function GameHud.CreateEmbeddedRollDialog()
             tableModePanel:SetClassTree("rolling", false)
             tableModePanel:SetClassTree("finishedRolling", true)
             ShowTableDiceFaces(rollInfoArg)
-            --Highlight result immediately and enable click-to-override.
+            --Highlight the result and allow click-to-override, except under
+            --Strictly Enforce Rolls, where the dice result stands.
             m_tableRoll_table:FireEvent("completeRollHighlight", rollInfoArg)
-            m_tableRoll_table:SetClass("rollComplete", true)
+            m_tableRoll_table:SetClass("selectable", not m_strictRolls)
         end
         SetProceedForRollInfo(rollInfoArg)
     end
@@ -7889,7 +7987,7 @@ function GameHud.CreateEmbeddedRollDialog()
         m_tableRoll_state.rolls = nil
         m_tableRoll_state.lastRollInfo = nil
         m_tableRoll_state.lastRollProperties = nil
-        m_tableRoll_table:SetClass("rollComplete", false)
+        m_tableRoll_table:SetClass("selectable", false)
         resultPanel.data.cancelWithdrawn = false
 
         --Outer-closure cancelRoll is read by CancelTableRoll.
@@ -7942,6 +8040,37 @@ function GameHud.CreateEmbeddedRollDialog()
         if t == nil or not t:IsChoice() then
             PopulateTableRollRows()
             ArmTableDice()
+        end
+
+        --A roll the Monster AI plays (aiRoll, see ShowDialog) or one for a token
+        --the AI controls: pick the choice, throw the dice, and Proceed with no
+        --click. MonsterAI.ChooseTableRow picks a choice table's row (nil = the
+        --first); the Hero AI answers it for the Conduit's prayer.
+        local creatureForAI = options.creature
+        m_tableRoll_state.aiDriven = options.aiRoll == true
+            or (creatureForAI ~= nil and creatureForAI:IsAIControlled())
+        if m_tableRoll_state.aiDriven then
+            if t ~= nil and t:IsChoice() then
+                local monsterAI = rawget(_G, "MonsterAI")
+                local chooser = monsterAI ~= nil and rawget(monsterAI, "ChooseTableRow") or nil
+                local rowIndex = nil
+                if chooser ~= nil then
+                    local ok, result = pcall(chooser, creatureForAI, t)
+                    if ok then
+                        rowIndex = tonumber(result)
+                    end
+                end
+                local choice = rowIndex ~= nil and m_tableRoll_choicePanel.children[rowIndex] or nil
+                if choice ~= nil then
+                    ChoicePanelPress(choice)
+                end
+            end
+            local guid = m_tableRoll_state.guid
+            dmhub.Schedule(0.1, function()
+                if m_tableRoll_rollButton.valid and m_tableRoll_state.guid == guid and not m_tableRoll_state.hasClosed then
+                    m_tableRoll_rollButton:FireEvent("press")
+                end
+            end)
         end
 
         resultPanel:SetClass("hidden", false)
@@ -8272,6 +8401,11 @@ function GameHud.CreateEmbeddedRollDialog()
 
                 m_options = options
 
+                --A reused dialog must not carry the last roll's cost hold or warning over;
+                --RecalculateMultiTargets below decides them again for this roll.
+                m_costGate.blocked = false
+                m_costGate.warning = false
+
                 --this dialog is reused: a fresh roll can be backed out of
                 --until its dice are thrown (see submit), unless it was shown
                 --with noCancel.
@@ -8480,6 +8614,11 @@ function GameHud.CreateEmbeddedRollDialog()
                 element.data.Cancel()
             end,
             submit = function(element)
+                --A held roll cannot be thrown, from the cage or by autoroll: cancel the cast unpaid.
+                if m_costGate.blocked then
+                    element.data.Cancel()
+                    return
+                end
                 --The dice are being thrown (Roll Dice and a hurl from the cage
                 --both land here). A roll that must stand once thrown loses its
                 --close (X) and ESC now (RollDialogCancelOffered), so a landed
@@ -8518,6 +8657,8 @@ function GameHud.CreateEmbeddedRollDialog()
                     resultPanel:SetClassTree("rolling", true)
                     resultPanel:SetClassTree("finishedRolling", false)
                     ClearDiceFaces()
+                    --the dice are thrown: a cost warning ("or 2 with an edge") no longer applies.
+                    m_costGate.Recompute()
                     g_rollHolders[resultPanel] = true
                     BroadcastDialogState()
 
@@ -8533,6 +8674,61 @@ function GameHud.CreateEmbeddedRollDialog()
                     local aiProceeds = (creature ~= nil and creature:IsAIControlled()) or (m_options ~= nil and m_options.aiRoll == true)
                     print("AI:: SETTING UP EVENT", aiProceeds)
                     if aiProceeds then
+                        --An AI roller's surges, chosen by CharacterPanel.aiSurgeChooser (set by
+                        --Hero AI) once the dice and triggers have settled, just before the roll
+                        --is accepted. Applied through ApplyPhoneInput, so the dialog's own surge
+                        --rules (availability, per-roll cap, damage-only) decide.
+                        local function SpendAISurges()
+                            local chooser = rawget(CharacterPanel, "aiSurgeChooser")
+                            if chooser == nil or creature == nil or not m_surgeDamageAllowed or m_rollInfo == nil
+                                or rollProperties == nil or rollProperties.typeName ~= "RollPropertiesPowerTable" then
+                                return
+                            end
+                            local multi = m_multitargets ~= nil and #m_multitargets > 1
+                            local rows = {}
+                            local function AddRow(key, target, token)
+                                if token == nil or not token.valid then
+                                    return
+                                end
+                                local roll = EffectiveRollForTarget(target)
+                                local props = (target ~= nil and target.rollProperties) or rollProperties
+                                local tiers = props ~= nil and props:try_get("tiers") or nil
+                                if roll ~= nil and tiers ~= nil then
+                                    rows[#rows+1] = {key = key, token = token, tierText = tiers[RollUtils.DiceResultToTier(roll)]}
+                                end
+                            end
+                            if multi then
+                                for i, target in ipairs(m_multitargets or {}) do
+                                    AddRow(i, target, target.token)
+                                end
+                            else
+                                local target = m_multitargets ~= nil and m_multitargets[1] or nil
+                                local token = target ~= nil and target.token or nil
+                                if token == nil and targetCreature ~= nil then
+                                    token = dmhub.LookupToken(targetCreature)
+                                end
+                                AddRow(nil, target, token)
+                            end
+                            if #rows == 0 then
+                                return
+                            end
+                            local ok, choice = pcall(chooser, creature, rows, {
+                                available = creature:GetAvailableSurges() + rollProperties:try_get("surges", 0),
+                                maxPerTarget = creature:GetMaxSurgeCount(),
+                                surgeDamage = creature:HighestCharacteristic(),
+                            })
+                            if not ok then
+                                print("AI:: aiSurgeChooser failed:", choice)
+                                return
+                            end
+                            for _, row in ipairs(rows) do
+                                local count = type(choice) == "table" and tonumber(choice[row.key or 0]) or nil
+                                if count ~= nil and count > 0 then
+                                    ApplyPhoneInput{op = "surges", key = row.key, value = count}
+                                end
+                            end
+                        end
+
                         local TryToProceed
                         local m_timerState = nil
                         --wait state for an accepted trigger whose before-action
@@ -8619,6 +8815,7 @@ function GameHud.CreateEmbeddedRollDialog()
                                                     if m_resolveState.paused then
                                                         UpdateTriggerReactionPanel(nil)
                                                         if proceedAfterRollButton.valid then
+                                                            SpendAISurges()
                                                             proceedAfterRollButton:FireEventTree("press")
                                                         end
                                                         return
@@ -8663,6 +8860,7 @@ function GameHud.CreateEmbeddedRollDialog()
                                             callback = function()
                                                 UpdateAITriggerHint(nil)
                                                 if proceedAfterRollButton.valid then
+                                                    SpendAISurges()
                                                     proceedAfterRollButton:FireEventTree("press")
                                                 end
                                             end,
@@ -8680,6 +8878,7 @@ function GameHud.CreateEmbeddedRollDialog()
                                 else
                                     UpdateTriggerReactionPanel(nil)
                                     UpdateAITriggerHint(nil)
+                                    SpendAISurges()
                                     proceedAfterRollButton:FireEventTree("press")
                                 end
                             end
@@ -8909,6 +9108,18 @@ function GameHud.CreateEmbeddedRollDialog()
                                         c = nil
                                     else
                                         consumeOnceModifiers[onceKey] = true
+                                    end
+                                end
+
+                                --A squad's strike: each minion strikes its own target, so the roller's
+                                --own modifier (Steady Aim's edge) is used, and fires its trigger, as the
+                                --minion that struck this target -- not the minion the squad cast from.
+                                if c ~= nil and c == creatureUsed and target.token ~= nil and m_symbols ~= nil
+                                        and m_symbols.cast ~= nil and m_symbols.targetPairs ~= nil then
+                                    local rollerToken = dmhub.LookupToken(creatureUsed)
+                                    local striker = m_symbols.cast:MainAttackerForTarget(m_symbols, target.token, rollerToken)
+                                    if striker ~= nil and striker.valid and rollerToken ~= nil and striker.charid ~= rollerToken.charid then
+                                        c = striker.properties
                                     end
                                 end
 

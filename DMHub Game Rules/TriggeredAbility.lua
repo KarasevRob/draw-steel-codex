@@ -1389,6 +1389,7 @@ end
 --- @field alreadyPaid nil|boolean
 --- @field triggerDispatched nil|boolean Set by Trigger once a cast is started or scheduled; that cast answers complete.
 --- @field triggerPrompting nil|boolean Set by Trigger while a prompt is open; the prompt's end answers complete.
+--- @field promptId nil|string Set with triggerPrompting: the id of the prompt in the caster's available triggers.
 --- @field evaluatingAfterCasts nil|boolean Set on the second run of a triggerAfterCasts trigger, so it does not wait again.
 --- @field gatedByModifier nil|boolean Set by CharacterModifier:TriggerEvent, whose TriggerGatesPass a triggerAfterCasts trigger runs again after waiting.
 
@@ -1520,7 +1521,7 @@ function TriggeredAbility:TriggerUnguarded(characterModifier, creature, symbols,
 		--A dismissed trigger only executes its On Dismiss behaviors; it does
 		--not count as "using" the ability, so skip the finishability event.
 		if not remoteExecution.dismiss then
-			creature:DispatchEvent("finishability", {usedability = self})
+			creature:DispatchEvent("finishability", {usedability = self, partofanotherability = false, outerability = ActivatedAbility.NoOuterAbility()})
 		end
 
 		return
@@ -2042,7 +2043,7 @@ function TriggeredAbility:TriggerUnguarded(characterModifier, creature, symbols,
 		end
 		executeTrigger()
 		if self:ActionResource() == CharacterResource.triggerResourceId then
-			casterToken.properties:DispatchEvent("finishability", {usedability = self})
+			casterToken.properties:DispatchEvent("finishability", {usedability = self, partofanotherability = false, outerability = ActivatedAbility.NoOuterAbility()})
 		end
 	else
 		local guid = aiReactionId or dmhub.GenerateGuid()
@@ -2050,6 +2051,7 @@ function TriggeredAbility:TriggerUnguarded(characterModifier, creature, symbols,
 		--A waiting caller (argOptions.complete) is answered when the prompt
 		--ends: by the cast if it was accepted, else after promptBody returns.
 		argOptions.triggerPrompting = true
+		argOptions.promptId = guid
 		local promptBody = function()
 			--Register as the live watcher for this prompt before it becomes
 			--visible: an acceptance is consumed by this coroutine, never by
@@ -2520,7 +2522,7 @@ function TriggeredAbility:TriggerUnguarded(characterModifier, creature, symbols,
 						--it does not count as "using" the ability, so skip the
 						--finishability event (which can chain other triggers).
 						if not isDismiss then
-							casterToken.properties:DispatchEvent("finishability", {usedability = self})
+							casterToken.properties:DispatchEvent("finishability", {usedability = self, partofanotherability = false, outerability = ActivatedAbility.NoOuterAbility()})
 						end
 					end)
 				end
@@ -2605,7 +2607,7 @@ function TriggeredAbility:ExecuteTriggerCast(args)
 	--Skipped on dismiss (the reaction was declined, not used).
 	--Gate on the normal trigger resource so free triggered actions don't count.
 	if not isDismissExec and self:ActionResource() == CharacterResource.triggerResourceId then
-		casterToken.properties:DispatchEvent("usetriggeredaction", {usedability = self, cast = symbols and symbols.cast})
+		casterToken.properties:DispatchEvent("usetriggeredaction", {usedability = self, cast = symbols and symbols.cast, partofanotherability = false, outerability = ActivatedAbility.NoOuterAbility()})
 	end
 	local options = { symbols = symbols, alreadyPaid = argOptions.alreadyPaid, dismiss = isDismissExec, modContext = args.modContext }
 	local needCoroutine = self:CastInstantPortion(casterToken, targets, options)

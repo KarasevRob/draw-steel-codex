@@ -768,6 +768,15 @@ local function ShowRollPrompt(check, dialogParams)
     return LegacyPromptHandle(gamehud.rollDialog.data.ShowDialog(dialogParams))
 end
 
+--True when the Hero AI plays this hero, so its rolls are made like a monster's.
+--rawget: the Monster AI module may not be loaded.
+--- @param tok CharacterToken|nil
+--- @return boolean
+local function HeroAIPlaysToken(tok)
+	local monsterAI = rawget(_G, "MonsterAI")
+	return tok ~= nil and monsterAI ~= nil and monsterAI.IsAIHero ~= nil and monsterAI.IsAIHero(tok) == true
+end
+
 --Whether this client puts up the roll a request asks of `tok`. A plain player
 --rolls for what they control; the Director or host rolls for non-player tokens
 --(or for anything when no players are online); a player host also rolls for its
@@ -792,13 +801,14 @@ local function ShouldPromptForToken(tok, info, havePlayersOnline)
 		return info.forceuserid == dmhub.loginUserid
 	end
 
-	local hostRollsForMonster = IsDMOrPlayerHost() and tok.playerControlled == false
+	local hostRollsForMonster = IsDMOrPlayerHost() and (tok.playerControlled == false or HeroAIPlaysToken(tok))
 	if not (tok.canControl or hostRollsForMonster) then
 		return false
 	end
 
 	--(playerHostMode reads nil on engine builds without it, keeping the old behavior exactly.)
 	return IsDMOrPlayerHost() == false or tok.playerControlled == false or not havePlayersOnline
+		or HeroAIPlaysToken(tok)
 		or (dmhub.playerHostMode == true and tok.ownerId == dmhub.loginUserid)
 end
 
@@ -986,7 +996,7 @@ function GameHud:RequireRollListenerPanel()
 									--A player host (no Director) has no one to hand a monster's
 									--roll to, so it rolls it automatically even with the AI stopped.
 									local aiRoll = false
-									if IsDMOrPlayerHost() and tok.playerControlled == false then
+									if IsDMOrPlayerHost() and (tok.playerControlled == false or HeroAIPlaysToken(tok)) then
 										local monsterAI = rawget(_G, "MonsterAI")
 										if (monsterAI ~= nil and monsterAI.IsAIRunning ~= nil and monsterAI.IsAIRunning()) or dmhub.playerHostMode == true then
 											aiRoll = true
@@ -1024,7 +1034,7 @@ function GameHud:RequireRollListenerPanel()
 										end
 									--real hosting check: monster resistance rolls must keep
 									--auto-resolving on a player host or the AI stalls on a prompt.
-									elseif IsDMOrPlayerHost() and tok.playerControlled == false then
+									elseif IsDMOrPlayerHost() and (tok.playerControlled == false or HeroAIPlaysToken(tok)) then
 										if check.type == "resistance_power_roll" then
 											autoroll = {
 												id = "monsterSaves",
@@ -2323,7 +2333,8 @@ local g_groupRollDismissed = {}
 local g_groupRollLayer = nil
 
 --The board's check for a request, or nil if the request does not go on the
---board. Silent abilities ask for no UI, so they stay off it.
+--board. Silent abilities ask for no UI, so they stay off it. The engine keeps
+--a request's own `silent` flag out of request.info, so read it from the check.
 --- @param info table|nil the request's info (a RollRequest)
 --- @return RollCheck|nil
 local function GroupRollCheck(info)
@@ -2331,7 +2342,7 @@ local function GroupRollCheck(info)
 		return nil
 	end
 	local check = info.checks ~= nil and info.checks[1] or nil
-	if check == nil or not g_groupRollCheckIds[check.id] then
+	if check == nil or not g_groupRollCheckIds[check.id] or check:try_get("silent", false) then
 		return nil
 	end
 	local checkInfo = check:try_get("info")
@@ -3789,7 +3800,8 @@ function RollRequestIsForAICaster(casterToken)
 	if creature.IsTokenAIControlled(casterToken.charid) then
 		return true
 	end
-	return creature.GetAIActivityInProgress() ~= nil and not casterToken.playerControlled
+	return creature.GetAIActivityInProgress() ~= nil
+		and (not casterToken.playerControlled or HeroAIPlaysToken(casterToken))
 end
 
 --"Waiting for resistance rolls to be processed before proceeding (Shadow,
@@ -3925,9 +3937,12 @@ function AwaitAIRequestedActionCoroutine(actionid, resultTable)
 			end
 
 			--With no Director, hold the finished board until a player presses
-			--Continue on it, so the table can see what was rolled.
+			--Continue on it, so the table can see what was rolled. Not when
+			--the Hero AI plays every hero: no player is there to press it.
+			local humanAtTable = monsterAI == nil or rawget(monsterAI, "AnyHumanPlayedHero") == nil
+				or monsterAI.AnyHumanPlayedHero()
 			local holdForContinue = false
-			if outstanding == 0 and #remove == 0 and dmhub.directorlessPlay
+			if outstanding == 0 and #remove == 0 and dmhub.directorlessPlay and humanAtTable
 					and GroupRollCheck(action.info) ~= nil and action.info.continued ~= true then
 				holdForContinue = true
 				if action.info.awaitingContinue ~= true then

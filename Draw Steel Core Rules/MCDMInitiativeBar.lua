@@ -7638,8 +7638,14 @@ function GameHud:NextInitiative(oncomplete)
 					--claimed turn and flip the side (KC6TUXEY), so only record that
 					--the ended entry has acted; the claimant's own End Turn advances.
 					local priorityids = initiativeQueue:try_get("priorityids")
+					local endedHadPriority = initiativeQueue:HasPriority(currentInitiativeId)
 					if priorityids ~= nil and currentInitiativeId ~= nil then
 						priorityids[currentInitiativeId] = nil
+					end
+					--Skipping NextTurn also skips this turn handing the pick to the other side. A priority
+					--claimant won't hand it over when it ends, so do it now, unless this was a priority turn too.
+					if initiativeQueue:HasPriority(claimedBy) and not endedHadPriority then
+						initiativeQueue.playersTurn = not initiativeQueue.playersTurn
 					end
 					InitiativeQueue.SetTurnTaken(initiativeQueue, initiativeQueue.entries[currentInitiativeId])
 					print(string.format("ENDTURN:: %s's turn was claimed by %s during the handoff; not advancing", tostring(currentInitiativeId), tostring(claimedBy)))
@@ -7652,6 +7658,8 @@ function GameHud:NextInitiative(oncomplete)
 			if newRound then
 				self:NewRound()
 			end
+
+			creature.ClearLapsedEffectsOnAllTokens("endturn")
 
 			--recalculate self.currentInitiativeId
 			mainInitiativeBar:FireEvent("refresh")
@@ -7816,6 +7824,10 @@ function GameHud:NewRound()
     --A dead or despawned caster never begins another turn, so its turn-scoped auras
     --have to be expired here instead of from the caster's own turn boundary.
     Aura.RemoveOrphanedTurnScopedAuras()
+
+    --covers every round change, including "Skip to Next Round" and "Set Has Moved",
+    --which never go through NextInitiative.
+    creature.ClearLapsedEffectsOnAllTokens("endround")
 
     local message = BeginRoundChatMessage.new{
         round = info.initiativeQueue.round,

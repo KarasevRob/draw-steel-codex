@@ -182,6 +182,8 @@ end
 --- @class StatHistory: GameType Keeps history of a stat.
 --- @field new fun(o?: table): StatHistory
 --- @field entries StatHistoryEntry[] The list of entries the stat history has.
+--- @field _tmp_owner nil|creature Set while a history from GetStatHistory is not yet attached to its creature.
+--- @field _tmp_key nil|string The property key the history attaches under on _tmp_owner.
 StatHistory = RegisterGameType("StatHistory")
 
 function StatHistory.Create()
@@ -194,6 +196,23 @@ end
 --- timestamp and userid are filled in here.
 --- @param data table
 function StatHistory:Append(data)
+	--A new history from GetStatHistory is only stored on its creature here, at its first
+	--entry. That happens inside the caller's ModifyProperties, so the whole record uploads.
+	local owner = self:try_get("_tmp_owner")
+	if owner ~= nil then
+		local key = self._tmp_key --[[@as string]]
+		local existing = owner:try_get(key)
+		--Two reads of the same stat can each make an unsaved history. Whichever appends
+		--first is saved, and later appends go to the saved one.
+		if existing ~= nil and existing ~= self and existing.typeName == "StatHistory" then
+			existing:Append(data)
+			return
+		end
+		self._tmp_owner = nil
+		self._tmp_key = nil
+		owner[key] = self
+	end
+
 	data["timestamp"] = ServerTimestamp()
 	data["userid"] = dmhub.userid
 
@@ -2108,6 +2127,8 @@ function creature.WalkingSpeed(self)
 end
 
 --- Gets the stat history tracker for the given stat id (e.g. "stamina", "max_stamina").
+--- When the stat has no history yet this returns an empty one that is NOT stored on the
+--- creature: reading it (tooltips do) changes nothing. Its first Append stores it.
 --- @param id string
 --- @return StatHistory
 function creature:GetStatHistory(id)
@@ -2115,7 +2136,8 @@ function creature:GetStatHistory(id)
 	local result = self:try_get(key)
 	if result == nil or result.typeName ~= "StatHistory" then --for some reason can end up with a raw table that isn't a stat history?
 		result = StatHistory.Create()
-		self[key] = result
+		result._tmp_owner = self
+		result._tmp_key = key
 	end
 	return result
 end
@@ -9196,6 +9218,108 @@ end
 --Creatures an outer EndingEffects call is already watching, so a nested call only runs its change.
 local g_endingEffects = {}
 
+--While set, ActiveOngoingEffects reads these instances as active (true) or inactive (false)
+--whatever their timers say. Used to measure the Stamina a staminaFloorOnEnd effect gives,
+--including one whose time has already run out.
+--- @type table<CharacterOngoingEffectInstance, boolean>|nil
+local g_activeOverride = nil
+
+--- Maximum Stamina with the given instances forced on or off, rebuilt with no caches.
+--- @param self creature
+--- @param override table<CharacterOngoingEffectInstance, boolean>
+--- @return number
+local function MaxStaminaWithOverride(self, override)
+    g_activeOverride = override
+    self:Invalidate()
+    local ok, result = pcall(self.MaxHitpoints, self)
+    g_activeOverride = nil
+    self:Invalidate()
+    if not ok then
+        error(result, 0)
+    end
+    return result
+end
+
+--- The ongoing effect instances on this creature whose effect has staminaFloorOnEnd.
+--- @param self creature
+--- @return CharacterOngoingEffectInstance[]|nil
+local function StaminaFloorInstances(self)
+    local items = self:try_get("ongoingEffects")
+    if items == nil or #items == 0 then
+        return nil
+    end
+    local result = nil
+    local effectsTable = GetTableCached("characterOngoingEffects") or {}
+    for _,instance in ipairs(items) do
+        if instance.typeName == "CharacterOngoingEffectInstance" then
+            local info = effectsTable[instance.ongoingEffectid]
+            if info ~= nil and info.staminaFloorOnEnd then
+                result = result or {}
+                result[#result+1] = instance
+            end
+        end
+    end
+    return result
+end
+
+--- Before an EndingEffects change: maximum Stamina with every staminaFloorOnEnd instance
+--- counted, and how much each one adds. Lapsed instances count as active (they stay on
+--- the creature until something clears them). Returns nil when there are none, which is
+--- the usual case.
+--- @param self creature
+--- @return nil|{maxStamina: number, bonuses: {instance: CharacterOngoingEffectInstance, bonus: number}[]}
+local function MeasureStaminaFloorBonuses(self)
+    local instances = StaminaFloorInstances(self)
+    if instances == nil or rawget(self, "_tmp_calculatingActiveModifiers") then
+        return nil
+    end
+    local override = {}
+    for _,instance in ipairs(instances) do
+        override[instance] = true
+    end
+    local maxAll = MaxStaminaWithOverride(self, override)
+    local bonuses = {}
+    for _,instance in ipairs(instances) do
+        override[instance] = false
+        bonuses[#bonuses+1] = {instance = instance, bonus = maxAll - MaxStaminaWithOverride(self, override)}
+        override[instance] = true
+    end
+    return {maxStamina = maxAll, bonuses = bonuses}
+end
+
+--- After an EndingEffects change: if a measured instance is gone, the lost maximum comes
+--- off current Stamina as usual, but it can't take it below 1, and Stamina already at 1 or
+--- less loses nothing. 20/36 losing +18 becomes 2/18; 10/36 becomes 1/18; 0/36 stays 0/18.
+--- @param self creature
+--- @param measured {maxStamina: number, bonuses: {instance: CharacterOngoingEffectInstance, bonus: number}[]}
+local function ApplyStaminaFloor(self, measured)
+    local present = {}
+    for _,instance in ipairs(self:try_get("ongoingEffects", {})) do
+        present[instance] = true
+        if instance.id ~= "deprecated" then
+            present[instance.id] = true
+        end
+    end
+    local lost = 0
+    for _,entry in ipairs(measured.bonuses) do
+        local instance = entry.instance
+        local stillThere = present[instance] or (instance.id ~= "deprecated" and present[instance.id])
+        if not stillThere then
+            lost = lost + entry.bonus
+        end
+    end
+    if lost == 0 then
+        return
+    end
+    --left alone, damage taken stays put and current Stamina drops by what was lost.
+    local before = measured.maxStamina - self.damage_taken
+    local floor = math.min(before, 1)
+    local giveBack = floor - (before - lost)
+    if giveBack > 0 then
+        self.damage_taken = math.max(0, self.damage_taken - giveBack)
+    end
+end
+
 --What is on a creature that can end, by a key that is the same before and after.
 local function EffectsOn(self)
     local result = {}
@@ -9234,11 +9358,23 @@ function creature:EndingEffects(cause, fn)
     if not okBefore then
         return fn()
     end
+
+    --a failed measurement only loses the Stamina adjustment, never the change itself.
+    local okMeasure, staminaFloor = pcall(MeasureStaminaFloorBonuses, self)
+    if not okMeasure then
+        dmhub.Error(string.format("EndingEffects: could not measure staminaFloorOnEnd effects: %s", tostring(staminaFloor)))
+        staminaFloor = nil
+    end
+
     g_endingEffects[self] = true
     local results = table.pack(xpcall(fn, debug.traceback))
     g_endingEffects[self] = nil
     if not results[1] then
         error(results[2], 0)
+    end
+
+    if staminaFloor ~= nil then
+        ApplyStaminaFloor(self, staminaFloor)
     end
 
     local okAfter, after = pcall(EffectsOn, self)
@@ -9325,7 +9461,11 @@ function creature:ActiveOngoingEffects(excludeTemporary)
 		elseif effectsTable ~= nil and effectsTable[cond.ongoingEffectid] == nil then
 			--skip: definition not loaded on this client
 		else
-			if not cond:Expired() then
+			local override = nil
+			if g_activeOverride ~= nil then
+				override = g_activeOverride[cond]
+			end
+			if override == true or (override == nil and not cond:Expired()) then
 				result[#result+1] = cond
 			end
 		end
@@ -9333,6 +9473,63 @@ function creature:ActiveOngoingEffects(excludeTemporary)
 	end
 
 	return result
+end
+
+--- Timed effects lapse with no one removing them: Expired() just starts returning true.
+--- This takes lapsed ones off the creature through EndingEffects, so they are reported as
+--- ended and staminaFloorOnEnd effects settle Stamina. Call it where time moves on (the turn
+--- advancing, combat ending). Does nothing when nothing has lapsed.
+--- @param cause nil|string Passed to EndingEffects.
+function creature:ClearLapsedOngoingEffects(cause)
+	local items = self:try_get("ongoingEffects")
+	if items == nil or #items == 0 then
+		return
+	end
+	local lapsed = false
+	for _,instance in ipairs(items) do
+		if instance.typeName == "CharacterOngoingEffectInstance" and instance:Expired() then
+			lapsed = true
+			break
+		end
+	end
+	if not lapsed then
+		return
+	end
+	local token = dmhub.LookupToken(self)
+	if token == nil then
+		return
+	end
+	token:ModifyProperties{
+		description = "Clear lapsed effects",
+		undoable = false,
+		execute = function()
+			self:EndingEffects(cause, function()
+				local kept = {}
+				for _,instance in ipairs(self:try_get("ongoingEffects", {})) do
+					if instance.typeName ~= "CharacterOngoingEffectInstance" or not instance:Expired() then
+						kept[#kept+1] = instance
+					end
+				end
+				self.ongoingEffects = kept
+			end)
+		end,
+	}
+end
+
+--- ClearLapsedOngoingEffects on every token on the map. Timed effects that ran out as
+--- the turn or round moved on are taken off at once, before anyone acts, so Growth
+--- Potion and the like settle Stamina at the right moment. Call it wherever the
+--- initiative queue's round or turn counter moves.
+--- @param cause nil|string Passed to EndingEffects.
+function creature.ClearLapsedEffectsOnAllTokens(cause)
+	for _,tok in ipairs(dmhub.allTokens) do
+		if tok.valid and tok.properties ~= nil then
+			local ok, err = pcall(tok.properties.ClearLapsedOngoingEffects, tok.properties, cause)
+			if not ok then
+				dmhub.Error(string.format("ClearLapsedOngoingEffects threw for %s: %s", tostring(tok.charid), tostring(err)))
+			end
+		end
+	end
 end
 
 function creature:ApplyTemporaryEffect(effect)
@@ -12161,7 +12358,12 @@ local function StampEventCause(info)
     end
 end
 
-function creature:TriggerEvent(eventName, info, alreadyTriggeredOnOthers, localFilter)
+--waiter: optional {pending = 0, promptIds = {}}. Each automatic trigger of this creature
+--that the event reaches adds 1 and takes it off when it has resolved, so a caller can yield
+--until pending is 0; those run inside the caller's cast. A trigger that raises a prompt adds
+--the prompt's id to promptIds instead, and its ability runs after the cast as usual.
+--- @param waiter? {pending: integer, promptIds: string[]}
+function creature:TriggerEvent(eventName, info, alreadyTriggeredOnOthers, localFilter, waiter)
     StampEventCause(info)
     --every other creature hears this event too, with subject set; the copy with no subject
     --is the creature that fell, so the fall is reported once.
@@ -12186,7 +12388,7 @@ function creature:TriggerEvent(eventName, info, alreadyTriggeredOnOthers, localF
     end
 
 	for i,mod in ipairs(mods) do
-		local triggered = mod.mod:TriggerEvent(self, eventName, info, mod, debugLog, localFilter)
+		local triggered = mod.mod:TriggerEvent(self, eventName, info, mod, debugLog, localFilter, waiter)
 		if triggered then
 			result = true
 		end
@@ -12418,6 +12620,18 @@ local function DescribeRelayEvent(event)
     return string.format("event=%s to=%s timestamp=%s age=%s info={%s}",
         tostring(event.eventName), tostring(event.userid), tostring(event.timestamp),
         age ~= nil and string.format("%.1fs", age) or "n/a", table.concat(keys, ","))
+end
+
+--- Events can name a creature with a function instead of the creature itself (a forced
+--- move's pusher), and a function cannot be sent to another machine. Returns the creature
+--- the function names; any other value comes back unchanged. A function that errors is
+--- dropped instead of stopping the whole event from being sent.
+--- @param value any
+--- @return any
+local function UnwrapSymbolFunction(value)
+    local unwrapped = nil
+    pcall(function() unwrapped = Utils.ResolveGoblinScriptObject(value) end)
+    return unwrapped
 end
 
 function SerializeEventValue(value, visited)
@@ -12660,10 +12874,15 @@ end
 
 function creature:QueueAIReactionEvent(eventName, info, controller, abilityNames)
     local id = dmhub.GenerateGuid()
+    --SerializeEventValue drops functions, so a pusher named by one would never arrive.
+    local sendable = {}
+    for key,value in pairs(info) do
+        sendable[key] = UnwrapSymbolFunction(value)
+    end
     local message = {
         id = id, activityId = info.aiActivityId, eventName = eventName,
         userid = controller, timestamp = AIReactionTimestamp(), attempt = 1,
-        info = SerializeEventValue(info), ability = table.concat(abilityNames, ", "),
+        info = SerializeEventValue(sendable), ability = table.concat(abilityNames, ", "),
     }
     --Keep a private intact copy even if the shared request is lost or damaged.
     local outbox = self:get_or_add("_tmp_aiReactionOutbox", {})
@@ -12876,7 +13095,8 @@ end
 --Sends an event to the machine of the user who answers this creature's prompts;
 --that machine evaluates the creature's triggers for it.
 --- @param eventName string
---- @param info nil|table The event's details; tokens and creatures in it are sent as charid references.
+--- @param info nil|table The event's details; tokens and creatures in it, including a creature
+--- named by a function (a forced move's pusher), are sent as charid references.
 --- @param activecontroller string The userid of the machine that should evaluate the triggers.
 --- @param abilityNames string[] Names of the triggers being relayed, for the log.
 function creature:RelayEventToController(eventName, info, activecontroller, abilityNames)
@@ -12889,6 +13109,7 @@ function creature:RelayEventToController(eventName, info, activecontroller, abil
         local serializedInfo = {}
         local visited = {}
         for k,v in pairs(info) do
+            v = UnwrapSymbolFunction(v)
             if type(v) == "table" then
                 local id = dmhub.LookupTokenId(v)
                 if id ~= nil then

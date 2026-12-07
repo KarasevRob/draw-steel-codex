@@ -11,7 +11,8 @@ print("DiceStudio:: Register")
 DockablePanel.Register{
 	name = "Dice Studio",
 	icon = "ui-icons/d8.png",
-	vscroll = true,
+	-- The panel scrolls its own settings, below the pinned search box (CreateDiceStudioPanel).
+	vscroll = false,
 	minHeight = 100,
 	content = function()
         print("DiceStudio:: CreatePanel")
@@ -2492,6 +2493,69 @@ do
 	g_materialFields.DualityDiceMaterial = fields
 end
 
+-- ObsidianEmberDiceMaterial: everything PBRTexturedDiceMaterial has, plus black obsidian glass
+-- with an ember core deep inside (see ObsidianEmber.shader). Heat sets how hot the core burns
+-- and is meant to be driven by the set's dice script: die.surface:SetFloat("_Heat", x).
+-- Built from the PBRTextured list above so the shared rows never drift apart.
+do
+	local fields = {}
+	for _, field in ipairs(g_materialFields.PBRTexturedDiceMaterial) do
+		fields[#fields + 1] = field
+	end
+
+	local emberFields = {
+		-- The ember core.
+		{ name = "_Heat", type = "Range", min = 0, max = 2, default = 0.5, description = "Heat" },
+		{ name = "_EmberIntensity", type = "Range", min = 0, max = 8, default = 2.5, description = "Ember Intensity" },
+		{ name = "_EmberColorDeep", type = "Color", description = "Ember Deep Color" },
+		{ name = "_EmberColorHot", type = "Color", description = "Ember Hot Color" },
+		{ name = "_EmberColorCore", type = "Color", description = "Ember Core Color" },
+		{ name = "_EmberScale", type = "Range", min = 0.5, max = 8, default = 2.4, description = "Ember Detail" },
+		{ name = "_EmberAmount", type = "Range", min = 0, max = 1, default = 0.5, description = "Ember Amount" },
+		{ name = "_Filaments", type = "Range", min = 0, max = 1, default = 0.8, description = "Swirl Streaks" },
+		{ name = "_SwirlSpeed", type = "Range", min = 0, max = 2, default = 0.35, description = "Swirl Speed" },
+		{ name = "_CoreSize", type = "Range", min = 0.2, max = 1.5, default = 0.75, description = "Core Size" },
+		{ name = "_EmberDepth", type = "Range", min = 0.05, max = 0.6, default = 0.28, description = "Core Depth" },
+		{ name = "_Smoke", type = "Range", min = 0, max = 1, default = 0.45, description = "Smoke" },
+
+		-- Ember glitter: glowing flakes all through the die, heated with the core (Heat above), in
+		-- their own colours. The defaults match the ember colours.
+		{ name = "_Glitter", type = "Range", min = 0, max = 1, default = 0.7, description = "Glitter Amount" },
+		{ name = "_GlitterScale", type = "Range", min = 6, max = 60, default = 24, description = "Glitter Fineness" },
+		{ name = "_GlitterSize", type = "Range", min = 0.25, max = 2, default = 1, description = "Glitter Size" },
+		{ name = "_GlitterBrightness", type = "Range", min = 0, max = 6, default = 2.4, description = "Glitter Brightness" },
+		{ name = "_GlitterColorDeep", type = "Color", description = "Glitter Deep Color" },
+		{ name = "_GlitterColorHot", type = "Color", description = "Glitter Hot Color" },
+		{ name = "_GlitterColorFlash", type = "Color", description = "Glitter Flash Color" },
+		{ name = "_GlitterFlow", type = "Range", min = 0, max = 2, default = 0.5, description = "Glitter Flow" },
+		{ name = "_GlitterCurrents", type = "Range", min = 0, max = 1, default = 0.95, description = "Glitter Currents" },
+		{ name = "_GlitterTwinkle", type = "Range", min = 0, max = 1, default = 0.6, description = "Glitter Twinkle" },
+		{ name = "_GlitterDepth", type = "Range", min = 0.05, max = 1, default = 0.6, description = "Glitter Depth" },
+		-- How the glitter's liquid moves with the die (simulated per die by the engine).
+		{ name = "_GlitterInertia", type = "Range", min = 0, max = 1, default = 0.5, description = "Glitter Inertia" },
+		{ name = "_GlitterStir", type = "Range", min = 0, max = 2, default = 1, description = "Glitter Stir" },
+
+		-- A soft dark shadow in the glass behind the numbers, so they stand out from the glow inside.
+		{ name = "_NumberShadow", type = "Range", min = 0, max = 1, default = 1, description = "Number Shadow" },
+		{ name = "_NumberShadowSpread", type = "Range", min = 0, max = 1, default = 0.6, description = "Number Shadow Spread" },
+		{ name = "_NumberShadowOffset", type = "Range", min = 0, max = 1, default = 0.7, description = "Number Shadow Offset" },
+
+		-- The obsidian glass.
+		{ name = "_GlassReflect", type = "Range", min = 0, max = 2, default = 1, description = "Reflection" },
+		{ name = "_Ripples", type = "Range", min = 0, max = 1, default = 0.35, description = "Fracture Ripples" },
+		{ name = "_AshSpecks", type = "Range", min = 0, max = 1, default = 0.4, description = "Ash" },
+		{ name = "_AshColor", type = "Color", description = "Ash Color" },
+		{ name = "_RimColor", type = "Color", description = "Rim Color" },
+		{ name = "_RimStrength", type = "Range", min = 0, max = 4, default = 0.35, description = "Rim Strength" },
+		{ name = "_RimPower", type = "Range", min = 0.5, max = 8, default = 3, description = "Rim Width" },
+	}
+	for _, field in ipairs(emberFields) do
+		fields[#fields + 1] = field
+	end
+
+	g_materialFields.ObsidianEmberDiceMaterial = fields
+end
+
 local CreateDicePanel
 
 -- Builds a panel that edits the tuned shader properties of a dice material.
@@ -2833,6 +2897,104 @@ local CreateMaterialPropertiesPanel = function(opts)
 			element:FireEventTree("refreshDice")
 		end,
 	}
+end
+
+-- Settings search: the box pinned above the Dice Studio's settings. While it has text, only the
+-- setting rows (formPanel) whose label contains it stay visible, sections (gui.TreeNode) holding a
+-- match open on their own, and a section whose title matches shows whole. Everything else hides.
+-- Rows already hidden by the panel's own state (a switched-off effect, a gated row, a section
+-- that does not apply to this set) are left alone. Clearing the box shows everything again and
+-- closes the sections the search opened. Search hiding uses its own class, studioSearchMiss, so it
+-- never disturbs the panel's own "collapsed" states.
+local g_searchMissClass = "studioSearchMiss"
+
+-- True when one of the row's labels contains the query.
+local function StudioSearchRowMatches(row, query)
+	local labels = row:GetChildrenWithClassRecursive("formLabel")
+	if #labels == 0 then
+		labels = row:GetChildrenWithClassRecursive("label")
+	end
+	for _, label in ipairs(labels) do
+		local text = label.text
+		if type(text) == "string" and string.find(string.lower(text), query, 1, true) ~= nil then
+			return true
+		end
+	end
+	return false
+end
+
+local StudioSearchVisit
+
+-- Visits each child of 'parent'; true when any of them is shown by the search.
+local function StudioSearchVisitChildren(parent, query, sectionMatched, opened)
+	local any = false
+	for i = 0, parent.childCount - 1 do
+		if StudioSearchVisit(parent:GetChild(i), query, sectionMatched, opened) then
+			any = true
+		end
+	end
+	return any
+end
+
+-- Applies the search to 'el' and everything inside it. Returns true when 'el' is shown.
+-- sectionMatched: an enclosing section's title matched, so everything inside shows.
+-- opened: the sections this search opened, to close again when it is cleared.
+StudioSearchVisit = function(el, query, sectionMatched, opened)
+	if el:HasClass("collapsed") or el:HasClass("hidden") then
+		-- Hidden by the panel's own state: leave it to the panel.
+		el:SetClass(g_searchMissClass, false)
+		return false
+	end
+
+	local data = el.data
+	if data ~= nil and type(data.isCollapsed) == "function" and el.childCount >= 2 then
+		-- A section: its header (child 0) holds the title, child 1 the contents.
+		local title = ""
+		local titleLabels = el:GetChild(0):GetChildrenWithClass("folderLabel")
+		if titleLabels[1] ~= nil and type(titleLabels[1].text) == "string" then
+			title = string.lower(titleLabels[1].text)
+		end
+		local titleMatched = sectionMatched or string.find(title, query, 1, true) ~= nil
+		local any = StudioSearchVisitChildren(el:GetChild(1), query, titleMatched, opened)
+		local show = titleMatched or any
+		el:SetClass(g_searchMissClass, not show)
+		if show and data.isCollapsed() then
+			data.toggleCollapsed()
+			opened[#opened + 1] = el
+		end
+		return show
+	end
+
+	if el:HasClass("formPanel") then
+		-- A setting row.
+		local show = sectionMatched or StudioSearchRowMatches(el, query)
+		el:SetClass(g_searchMissClass, not show)
+		return show
+	end
+
+	-- Anything else (a group, a description, a button): shown when something inside it is.
+	local show = StudioSearchVisitChildren(el, query, sectionMatched, opened) or sectionMatched
+	el:SetClass(g_searchMissClass, not show)
+	return show
+end
+
+-- Runs the search over the settings in 'root' ("" clears it).
+local function StudioSearchApply(root, query, opened)
+	if query == "" then
+		for _, el in ipairs(root:GetChildrenWithClassRecursive(g_searchMissClass)) do
+			el:SetClass(g_searchMissClass, false)
+		end
+		-- Close the sections the search opened, unless they were closed by hand since.
+		for i = #opened, 1, -1 do
+			local node = opened[i]
+			if node.valid and not node.data.isCollapsed() then
+				node.data.toggleCollapsed()
+			end
+			opened[i] = nil
+		end
+		return
+	end
+	StudioSearchVisitChildren(root, query, false, opened)
 end
 
 
@@ -5137,6 +5299,404 @@ end
 		},
 	}
 
+	-- Inner Core: the Black Ash II ember core drawn inside dice whose surface material is glass
+	-- (MagicGlass, Liquid, ParticleGlass, CagedFlame). Authored per set (dicestudio.innerCore*),
+	-- drawn by DiceController.UpdateInnerCore via DMHub-Dice-InnerCore. The whole section is hidden
+	-- unless the set has a glass surface (dicestudio.innerCoreAvailable); its rows collapse while it
+	-- is off. A dice script can drive the heat per die with die.coreHeat. The Glitter switch adds
+	-- Black Ash II's ember glitter (dicestudio.innerCoreGlitter*) to the same layer.
+	local innerCoreSection
+	do
+		local function CoreAvailable()
+			return dicestudio.innerCoreAvailable == true
+		end
+
+		local function CoreSlider(label, minv, maxv, default, getter, setter)
+			return gui.Panel{
+				classes = {"formPanel"},
+				gui.Label{
+					classes = {"formLabel"},
+					halign = "left",
+					text = label,
+				},
+				gui.Slider{
+					style = { height = 26, width = 240, fontSize = 14 },
+					sliderWidth = 180,
+					labelWidth = 50,
+					minValue = minv,
+					maxValue = maxv,
+					value = getter() or default,
+					newmaterial = function(element)
+						element.value = getter() or default
+					end,
+					change = function(element)
+						setter(element.value)
+						RefreshDice()
+					end,
+				},
+			}
+		end
+
+		local function CoreColor(label, default, getter, setter)
+			return gui.Panel{
+				classes = {"formPanel"},
+				gui.Label{
+					classes = {"formLabel"},
+					halign = "left",
+					text = label,
+				},
+				gui.ColorPicker{
+					border = 2,
+					borderColor = "white",
+					width = 16,
+					height = 16,
+					value = getter() or default,
+					newmaterial = function(element)
+						element.value = getter() or default
+					end,
+					change = function(element)
+						setter(element.value)
+						RefreshDice()
+					end,
+				},
+			}
+		end
+
+		innerCoreSection = gui.Panel{
+			width = "100%",
+			height = "auto",
+			flow = "vertical",
+			create = function(element)
+				element:SetClass("collapsed", not CoreAvailable())
+			end,
+			newmaterial = function(element)
+				element:SetClass("collapsed", not CoreAvailable())
+			end,
+			refreshDice = function(element)
+				element:SetClass("collapsed", not CoreAvailable())
+			end,
+
+			gui.TreeNode{
+				text = "Inner Core",
+				width = "100%",
+				contentPanel = gui.Panel{
+					width = "100%",
+					height = "auto",
+					flow = "vertical",
+
+					gui.Label{
+						width = "100%",
+						height = "auto",
+						halign = "left",
+						fontSize = 12,
+						color = "#bbbbbbff",
+						text = "A glowing ember core inside glass dice.",
+					},
+
+					-- Enabled
+					gui.Panel{
+						classes = {"formPanel"},
+						gui.Label{
+							classes = {"formLabel"},
+							halign = "left",
+							text = "Enabled:",
+						},
+						gui.Check{
+							text = "",
+							halign = "left",
+							width = "auto",
+							minWidth = 0,
+							value = dicestudio.innerCoreEnabled,
+							newmaterial = function(element)
+								element.value = dicestudio.innerCoreEnabled
+							end,
+							change = function(element)
+								dicestudio.innerCoreEnabled = element.value
+								RefreshDice()
+								element.root:FireEventTree("refreshDice")
+							end,
+						},
+					},
+
+					-- Everything else collapses while disabled.
+					gui.Panel{
+						width = "100%",
+						height = "auto",
+						flow = "vertical",
+
+						create = function(element)
+							element:SetClass("collapsed", dicestudio.innerCoreEnabled ~= true)
+						end,
+						refreshDice = function(element)
+							element:SetClass("collapsed", dicestudio.innerCoreEnabled ~= true)
+						end,
+
+						CoreSlider("Heat:", 0, 2, 0.5,
+							function() return dicestudio.innerCoreHeat end,
+							function(v) dicestudio.innerCoreHeat = v end),
+						CoreSlider("Intensity:", 0, 8, 2.5,
+							function() return dicestudio.innerCoreIntensity end,
+							function(v) dicestudio.innerCoreIntensity = v end),
+						CoreColor("Deep Color:", "#800a00ff",
+							function() return dicestudio.innerCoreColorDeep end,
+							function(v) dicestudio.innerCoreColorDeep = v end),
+						CoreColor("Hot Color:", "#ff5c0aff",
+							function() return dicestudio.innerCoreColorHot end,
+							function(v) dicestudio.innerCoreColorHot = v end),
+						CoreColor("Core Color:", "#ffc761ff",
+							function() return dicestudio.innerCoreColorCore end,
+							function(v) dicestudio.innerCoreColorCore = v end),
+						CoreSlider("Detail:", 0.5, 8, 2.4,
+							function() return dicestudio.innerCoreScale end,
+							function(v) dicestudio.innerCoreScale = v end),
+						CoreSlider("Amount:", 0, 1, 0.5,
+							function() return dicestudio.innerCoreAmount end,
+							function(v) dicestudio.innerCoreAmount = v end),
+						CoreSlider("Streaks:", 0, 1, 0.8,
+							function() return dicestudio.innerCoreStreaks end,
+							function(v) dicestudio.innerCoreStreaks = v end),
+						CoreSlider("Swirl Speed:", 0, 2, 0.35,
+							function() return dicestudio.innerCoreSwirlSpeed end,
+							function(v) dicestudio.innerCoreSwirlSpeed = v end),
+						CoreSlider("Size:", 0.2, 1.5, 0.75,
+							function() return dicestudio.innerCoreSize end,
+							function(v) dicestudio.innerCoreSize = v end),
+						CoreSlider("Depth:", 0.05, 0.6, 0.28,
+							function() return dicestudio.innerCoreDepth end,
+							function(v) dicestudio.innerCoreDepth = v end),
+						CoreSlider("Smoke:", 0, 1, 0.45,
+							function() return dicestudio.innerCoreSmoke end,
+							function(v) dicestudio.innerCoreSmoke = v end),
+
+						-- Ember glitter in the same layer (Black Ash II's glitter): a switch, then its
+						-- rows, which collapse while it is off.
+						gui.Panel{
+							classes = {"formPanel"},
+							gui.Label{
+								classes = {"formLabel"},
+								halign = "left",
+								text = "Glitter:",
+							},
+							gui.Check{
+								text = "",
+								halign = "left",
+								width = "auto",
+								minWidth = 0,
+								value = dicestudio.innerCoreGlitter,
+								newmaterial = function(element)
+									element.value = dicestudio.innerCoreGlitter
+								end,
+								change = function(element)
+									dicestudio.innerCoreGlitter = element.value
+									RefreshDice()
+									element.root:FireEventTree("refreshDice")
+								end,
+							},
+						},
+						gui.Panel{
+							width = "100%",
+							height = "auto",
+							flow = "vertical",
+
+							create = function(element)
+								element:SetClass("collapsed", dicestudio.innerCoreGlitter ~= true)
+							end,
+							newmaterial = function(element)
+								element:SetClass("collapsed", dicestudio.innerCoreGlitter ~= true)
+							end,
+							refreshDice = function(element)
+								element:SetClass("collapsed", dicestudio.innerCoreGlitter ~= true)
+							end,
+
+							CoreSlider("Glitter Amount:", 0, 1, 0.7,
+								function() return dicestudio.innerCoreGlitterAmount end,
+								function(v) dicestudio.innerCoreGlitterAmount = v end),
+							CoreSlider("Glitter Fineness:", 6, 60, 24,
+								function() return dicestudio.innerCoreGlitterFineness end,
+								function(v) dicestudio.innerCoreGlitterFineness = v end),
+							CoreSlider("Glitter Size:", 0.25, 2, 1,
+								function() return dicestudio.innerCoreGlitterSize end,
+								function(v) dicestudio.innerCoreGlitterSize = v end),
+							CoreSlider("Glitter Brightness:", 0, 6, 2.4,
+								function() return dicestudio.innerCoreGlitterBrightness end,
+								function(v) dicestudio.innerCoreGlitterBrightness = v end),
+							CoreSlider("Glitter Flow:", 0, 2, 0.5,
+								function() return dicestudio.innerCoreGlitterFlow end,
+								function(v) dicestudio.innerCoreGlitterFlow = v end),
+							CoreSlider("Glitter Currents:", 0, 1, 0.95,
+								function() return dicestudio.innerCoreGlitterCurrents end,
+								function(v) dicestudio.innerCoreGlitterCurrents = v end),
+							CoreSlider("Glitter Twinkle:", 0, 1, 0.6,
+								function() return dicestudio.innerCoreGlitterTwinkle end,
+								function(v) dicestudio.innerCoreGlitterTwinkle = v end),
+							CoreSlider("Glitter Depth:", 0.05, 1, 0.6,
+								function() return dicestudio.innerCoreGlitterDepth end,
+								function(v) dicestudio.innerCoreGlitterDepth = v end),
+							CoreSlider("Glitter Inertia:", 0, 1, 0.5,
+								function() return dicestudio.innerCoreGlitterInertia end,
+								function(v) dicestudio.innerCoreGlitterInertia = v end),
+							CoreSlider("Glitter Stir:", 0, 2, 1,
+								function() return dicestudio.innerCoreGlitterStir end,
+								function(v) dicestudio.innerCoreGlitterStir = v end),
+							CoreColor("Glitter Deep Color:", "#800a00ff",
+								function() return dicestudio.innerCoreGlitterColorDeep end,
+								function(v) dicestudio.innerCoreGlitterColorDeep = v end),
+							CoreColor("Glitter Hot Color:", "#ff5c0aff",
+								function() return dicestudio.innerCoreGlitterColorHot end,
+								function(v) dicestudio.innerCoreGlitterColorHot = v end),
+							CoreColor("Glitter Flash Color:", "#ffc761ff",
+								function() return dicestudio.innerCoreGlitterColorFlash end,
+								function(v) dicestudio.innerCoreGlitterColorFlash = v end),
+						},
+					},
+				},
+			},
+		}
+	end
+
+	-- Moss: tufts growing over the dice's corners (the Reclaimed dice), drawn as shells that stand off
+	-- the die. Authored per set (dicestudio.moss*), drawn by DiceController.UpdateMoss via
+	-- DMHub-Dice-Moss. Each die places its own moss. The rows collapse while it is off.
+	local mossSection
+	do
+		local function MossSlider(label, minv, maxv, default, getter, setter)
+			return gui.Panel{
+				classes = {"formPanel"},
+				gui.Label{
+					classes = {"formLabel"},
+					halign = "left",
+					text = label,
+				},
+				gui.Slider{
+					style = { height = 26, width = 240, fontSize = 14 },
+					sliderWidth = 180,
+					labelWidth = 50,
+					minValue = minv,
+					maxValue = maxv,
+					value = getter() or default,
+					newmaterial = function(element)
+						element.value = getter() or default
+					end,
+					change = function(element)
+						setter(element.value)
+						RefreshDice()
+					end,
+				},
+			}
+		end
+
+		local function MossColor(label, default, getter, setter)
+			return gui.Panel{
+				classes = {"formPanel"},
+				gui.Label{
+					classes = {"formLabel"},
+					halign = "left",
+					text = label,
+				},
+				gui.ColorPicker{
+					border = 2,
+					borderColor = "white",
+					width = 16,
+					height = 16,
+					value = getter() or default,
+					newmaterial = function(element)
+						element.value = getter() or default
+					end,
+					change = function(element)
+						setter(element.value)
+						RefreshDice()
+					end,
+				},
+			}
+		end
+
+		mossSection = gui.TreeNode{
+			text = "Moss",
+			width = "100%",
+			contentPanel = gui.Panel{
+				width = "100%",
+				height = "auto",
+				flow = "vertical",
+
+				gui.Label{
+					width = "100%",
+					height = "auto",
+					halign = "left",
+					fontSize = 12,
+					color = "#bbbbbbff",
+					text = "Moss tufts on the dice corners.",
+				},
+
+				-- Enabled
+				gui.Panel{
+					classes = {"formPanel"},
+					gui.Label{
+						classes = {"formLabel"},
+						halign = "left",
+						text = "Enabled:",
+					},
+					gui.Check{
+						text = "",
+						halign = "left",
+						width = "auto",
+						minWidth = 0,
+						value = dicestudio.mossEnabled,
+						newmaterial = function(element)
+							element.value = dicestudio.mossEnabled
+						end,
+						change = function(element)
+							dicestudio.mossEnabled = element.value
+							RefreshDice()
+							element.root:FireEventTree("refreshDice")
+						end,
+					},
+				},
+
+				-- Everything else collapses while disabled.
+				gui.Panel{
+					width = "100%",
+					height = "auto",
+					flow = "vertical",
+
+					create = function(element)
+						element:SetClass("collapsed", dicestudio.mossEnabled ~= true)
+					end,
+					newmaterial = function(element)
+						element:SetClass("collapsed", dicestudio.mossEnabled ~= true)
+					end,
+					refreshDice = function(element)
+						element:SetClass("collapsed", dicestudio.mossEnabled ~= true)
+					end,
+
+					MossSlider("Coverage:", 0, 1, 0.5,
+						function() return dicestudio.mossCoverage end,
+						function(v) dicestudio.mossCoverage = v end),
+					MossSlider("Reach:", 0, 1, 0.35,
+						function() return dicestudio.mossReach end,
+						function(v) dicestudio.mossReach = v end),
+					MossSlider("Height:", 0.02, 0.3, 0.1,
+						function() return dicestudio.mossHeight end,
+						function(v) dicestudio.mossHeight = v end),
+					MossSlider("Tuft Size:", 0.02, 0.15, 0.055,
+						function() return dicestudio.mossTuftSize end,
+						function(v) dicestudio.mossTuftSize = v end),
+					MossSlider("Brightness:", 0, 3, 1,
+						function() return dicestudio.mossBrightness end,
+						function(v) dicestudio.mossBrightness = v end),
+					MossColor("Base Color:", "#223c1eff",
+						function() return dicestudio.mossColorBase end,
+						function(v) dicestudio.mossColorBase = v end),
+					MossColor("Mid Color:", "#5c8a3cff",
+						function() return dicestudio.mossColorMid end,
+						function(v) dicestudio.mossColorMid = v end),
+					MossColor("Tip Color:", "#bad670ff",
+						function() return dicestudio.mossColorTip end,
+						function(v) dicestudio.mossColorTip = v end),
+				},
+			},
+		}
+	end
+
 	-- Landing Rays: a one-shot fan of prismatic light rays that bursts OUTWARD past each die's
 	-- silhouette the moment it lands. A surface material (e.g. Prismatic) can only draw rays inside
 	-- the die's own mesh; this carries the same ray math into the surrounding area. Authored per set
@@ -7230,18 +7790,18 @@ end
 				width = "auto",
 				height = "auto",
 			},
+			-- Settings the search box does not match (see StudioSearchVisit).
+			{
+				selectors = {g_searchMissClass},
+				collapsed = 1,
+			},
 		},
 		width = "100%",
 		height = "auto",
+		-- Hangs from the top of its scroll area; centred (the default), the tall column overflowed
+		-- above the area as much as below, cutting off its first rows.
+		valign = "top",
 		flow = "vertical",
-
-		-- Drop the captured root when the panel is torn down, so RefreshDiceStudioInterface()
-		-- no-ops instead of firing events at a destroyed element tree.
-		destroy = function(element)
-			if g_studioPanelRoot == element then
-				g_studioPanelRoot = nil
-			end
-		end,
 
 		gui.Label{
 			classes = {"panelTitle"},
@@ -8118,6 +8678,9 @@ end
                             studio.material = idToMaterial[element.idChosen]
                             RefreshDice()
                             materialPropertiesPanel:FireEvent("newmaterial")
+                            -- Sections that depend on the surface (the Inner Core shows only for
+                            -- glass) re-check it.
+                            element.root:FireEventTree("refreshDice")
                         end,
                     },
                 },
@@ -8338,6 +8901,8 @@ end
 		physicsSection,
 
 		haloSection,
+		mossSection,
+		innerCoreSection,
 		rayBurstSection,
 		mapWarpSection,
 		infallHaloSection,
@@ -8354,9 +8919,103 @@ end
 
 	}
 
-	g_studioPanelRoot = resultPanel
+	-- The settings search, pinned above the scrolling settings (StudioSearchApply). The panel
+	-- registers with vscroll = false and scrolls the settings itself, which keeps the box in place.
+	local searchQuery = ""
+	local searchOpened = {}
+	local scrollPanel
+	-- Where the settings were scrolled to when a search began, restored when it is cleared.
+	local scrollBeforeSearch = nil
+	-- resetScroll: the query itself changed (typing), so show the results from the top.
+	local function RunSearch(resetScroll)
+		if not resultPanel.valid then
+			return
+		end
+		StudioSearchApply(resultPanel, searchQuery, searchOpened)
+		if not resetScroll then
+			return
+		end
 
-	return resultPanel
+		-- Show the results from the top: the old scroll position, kept as the content shrank,
+		-- left the first matches above the visible area. Set again a frame later, once the
+		-- layout has caught up with the new content height.
+		local target = 1
+		if searchQuery == "" then
+			target = scrollBeforeSearch or 1
+			scrollBeforeSearch = nil
+		end
+		scrollPanel.vscrollPosition = target
+		dmhub.Schedule(0.02, function()
+			if mod.unloaded or not scrollPanel.valid then
+				return
+			end
+			scrollPanel.vscrollPosition = target
+		end)
+	end
+	-- Rows rebuilt by a dice set change come back unfiltered; filter them again next frame.
+	local function RerunSearchSoon()
+		if searchQuery ~= "" then
+			dmhub.Schedule(0.05, function()
+				if mod.unloaded then
+					return
+				end
+				RunSearch()
+			end)
+		end
+	end
+
+	local searchInput = gui.SearchInput{
+		placeholderText = "Search settings...",
+		width = "100%-16",
+		-- The field's side padding (room for the magnifier) stays inside its width.
+		borderBox = true,
+		halign = "center",
+		vmargin = 6,
+		search = function(element, text)
+			local query = text or ""
+			if query ~= "" and searchQuery == "" and scrollPanel.valid then
+				scrollBeforeSearch = scrollPanel.vscrollPosition
+			end
+			searchQuery = query
+			RunSearch(true)
+		end,
+		newmaterial = RerunSearchSoon,
+		refreshDice = RerunSearchSoon,
+	}
+
+	-- Inset on the right only (halign left pins the left edge): the host window's resize strip
+	-- floats just inside the frame, over the scrollbar.
+	scrollPanel = gui.Panel{
+		width = "100%-8",
+		height = "100% available",
+		halign = "left",
+		valign = "top",
+		flow = "vertical",
+		vscroll = true,
+		resultPanel,
+	}
+
+	local rootPanel
+	rootPanel = gui.Panel{
+		width = "100%",
+		height = "100%",
+		flow = "vertical",
+
+		-- Drop the captured root when the panel is torn down, so RefreshDiceStudioInterface()
+		-- no-ops instead of firing events at a destroyed element tree.
+		destroy = function(element)
+			if g_studioPanelRoot == element then
+				g_studioPanelRoot = nil
+			end
+		end,
+
+		searchInput,
+		scrollPanel,
+	}
+
+	g_studioPanelRoot = rootPanel
+
+	return rootPanel
 end
 
 CreateDicePanel = function()

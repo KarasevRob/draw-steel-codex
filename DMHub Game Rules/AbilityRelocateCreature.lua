@@ -475,8 +475,10 @@ function ActivatedAbilityRelocateCreatureBehavior:Cast(ability, casterToken, tar
     print("RELOCATE:: TARGETS ==", targets)
     if #targets > 0 then
         local movementType = self.movementType
-        if options.symbols.shiftingOverride == false then
-            --the user overrode this to be a move instead of a shift.
+        --"Not Shifting" turns a shift into a move, and nothing else. A creature that
+        --cannot shift, such as a Slowed one, starts on "Not Shifting", so a teleport
+        --or jump must ignore the flag or it would walk.
+        if options.symbols.shiftingOverride == false and movementType == "shift" then
             movementType = "move"
         end
 
@@ -721,6 +723,9 @@ function ActivatedAbilityRelocateCreatureBehavior:Cast(ability, casterToken, tar
             end
 
             local forcemoveEvent = nil
+			--the square the push was aimed at, for the replay: it gives the direction even
+			--when the creature could not move at all.
+			local pushAim = nil
 			local collisionInfo = nil
 			local throughCreatures = ability:try_get("forcedMovementThroughCreatures", false)
 			local forcedPushOptions = casterToken.properties:GetForcedPushOptions()
@@ -749,6 +754,7 @@ function ActivatedAbilityRelocateCreatureBehavior:Cast(ability, casterToken, tar
 					---@cast loc -nil
 
 					local path = movementInfo.path
+					pushAim = {loc.x, loc.y}
                 print("RELOCATE:: to", loc.x, loc.y, loc.altitude, "->", path.destination.x, path.destination.y, path.destination.altitude)
 					local requestDist = math.min(loc:DistanceInTiles(path.origin), abilityDist)
 					local pathDist = path.destination:DistanceInTiles(path.origin)
@@ -917,6 +923,7 @@ function ActivatedAbilityRelocateCreatureBehavior:Cast(ability, casterToken, tar
                         pusher = options.symbols.invoker,
                         --what stability took off, saved on this clone by the ability that set the move up.
                         stability = ability:try_get("_tmp_forcedMoveStability"),
+                        aim = pushAim,
                     })
                 end) end
                 casterToken.properties:DispatchEvent("forcemove", forcemoveEvent)

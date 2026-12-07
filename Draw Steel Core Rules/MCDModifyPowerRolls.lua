@@ -282,44 +282,86 @@ local g_edgeBaneRequirements = {
     bane = true, doublebane = true, edge = true, doubleedge = true, nobane = true, noedge = true,
 }
 
+--True for a power-roll modifier whose requirement reads the roll's edge/bane tally.
+---@param modifier CharacterModifier
+---@return boolean
+local function HasEdgeBaneRequirement(modifier)
+    return modifier:try_get("behavior") == "power" and g_edgeBaneRequirements[modifier:try_get("rollRequirement", "none")] == true
+end
+
 --- A modifier that adds its own edge or bane and has an edge/bane roll requirement
 --- (e.g. Convocation of Quartz: "takes a bane if it doesn't already have a bane") has
 --- that requirement judged on the roll WITHOUT its own edge/bane. Returns what it adds,
 --- or nil when that rule does not apply to this modifier.
 --- @return nil|{edges: integer, banes: integer}
 function CharacterModifier:RollRequirementOwnContribution()
-    if self:try_get("behavior") ~= "power" or not g_edgeBaneRequirements[self:try_get("rollRequirement", "none")] then
+    if not HasEdgeBaneRequirement(self) then
         return nil
     end
     return g_ownRollCountByModtype[self:try_get("modtype", "none")]
 end
 
---- The roll dialogs build the roll text first and check roll requirements after. If the
---- check turns on or off a modifier whose own edge/bane counts in the text (see
---- RollRequirementOwnContribution), the text is stale and must be built again.
+--- True when this modifier removes, converts or ignores the very edges or banes its own
+--- requirement reads (Memonek Keeper of Order: "Remove Bane", needs a bane). Its check sees
+--- the roll after its own effect, so applying it can make its own check fail. It must not start a
+--- rebuild of the roll (RollRequirementChangedModifiers), and a rebuild started by another
+--- modifier keeps its effect in the rebuilt roll (KeepSelfJudgingModifiersOn).
+--- @return boolean
+function CharacterModifier:RollRequirementJudgesOwnEffect()
+    if not HasEdgeBaneRequirement(self) then
+        return false
+    end
+    local modType = ActivatedAbilityPowerRollBehavior.s_modificationTypesById[self:try_get("modtype", "none")]
+    return modType ~= nil and (modType.remove_edge or modType.remove_bane or modType.ignore_edges or modType.ignore_banes) == true
+end
+
+--- Call just before a roll dialog rebuilds its roll after the requirement check. Turns
+--- each self-judging modifier in `enabled` (the entries that were on when the pass began)
+--- back on. Its failure may be caused by its own effect alone, so the rebuild applies that
+--- effect again. The rebuild's own check usually turns it off afterwards; the rebuilt text
+--- and active list keep the effect.
+--- @param enabled table[] the enabled modifier entries the pass started with
+function CharacterModifier.KeepSelfJudgingModifiersOn(enabled)
+    for _,entry in ipairs(enabled) do
+        if entry.modifier ~= nil and entry.modifier:RollRequirementJudgesOwnEffect() then
+            entry.failsRequirement = nil
+            if entry.override == false then
+                entry.override = true
+            end
+        end
+    end
+end
+
+--- The roll dialogs build the roll text and the list of active modifiers first, and check
+--- roll requirements after. If the check turned a modifier on or off, both are stale and
+--- must be built again: the text may count that modifier's edge or bane, and the active
+--- list decides which modifiers' costs are paid when the roll is accepted (and what History
+--- shows, such as the damage type a surge dealt). A modifier whose requirement judges its own
+--- effect (RollRequirementJudgesOwnEffect) is not counted: applying it can make its own
+--- check fail, so counting it could rebuild on every pass.
 --- @param before table[] the enabled modifier entries the roll text was built from
 --- @param after table[] the enabled modifier entries after the requirement check
 --- @return boolean
-function CharacterModifier.RollRequirementChangedRollText(before, after)
+function CharacterModifier.RollRequirementChangedModifiers(before, after)
     local function Collect(entries)
         local result = {}
         for _,entry in ipairs(entries) do
-            if entry.modifier ~= nil and entry.modifier:RollRequirementOwnContribution() ~= nil then
+            if entry.modifier ~= nil and not entry.modifier:RollRequirementJudgesOwnEffect() then
                 result[entry] = true
             end
         end
         return result
     end
 
-    local a = Collect(before)
-    local b = Collect(after)
-    for entry,_ in pairs(a) do
-        if not b[entry] then
+    local enabledBefore = Collect(before)
+    local enabledAfter = Collect(after)
+    for entry,_ in pairs(enabledBefore) do
+        if not enabledAfter[entry] then
             return true
         end
     end
-    for entry,_ in pairs(b) do
-        if not a[entry] then
+    for entry,_ in pairs(enabledAfter) do
+        if not enabledBefore[entry] then
             return true
         end
     end
@@ -1199,8 +1241,8 @@ CharacterModifier.TypeInfo.power = {
 
                 for i,tier in ipairs(rollProperties.tiers) do
                     if damageModifierType == "none" then
-                        --add to existing damage
-                        local match = regex.MatchGroups(tier, "(?<damage>\\d+)\\s+" .. g_tierDamageTypes .. "damage", {indexes = true})
+                        --add to the tier's flat number: "20 + 9d6 damage" -> "23 + 9d6 damage".
+                        local match = RollPropertiesPowerTable.MatchFlatDamage(tier)
                         if match ~= nil then
                             local index = match.damage.index
                             local length = match.damage.length
@@ -1218,6 +1260,15 @@ CharacterModifier.TypeInfo.power = {
                             end
 
                             --printf("ROLL PROPERTIES: [%d]: %s -> %s", i, tier, rollProperties.tiers[i])
+                        else
+                            --dice-only damage ("9d6 damage"): put the bonus in front of the dice. Skip
+                            --a negative one, which the next modifier would read as positive ("-3 + 9d6"
+                            --reads as 3). tonumber, as safe_toint("-3") is nil; "1d4" counts as positive.
+                            local diceMatch = RollPropertiesPowerTable.MatchDiceOnlyDamage(tier)
+                            if diceMatch ~= nil and (tonumber(damage) or 1) > 0 then
+                                local diceIndex = diceMatch.dice.index
+                                tier = string.format("%s%s + %s", string.sub(tier, 1, diceIndex-1), damage, string.sub(tier, diceIndex))
+                            end
                         end
                     else
                         local extraDamage = string.format("%s %s damage", damage, damageModifierType)
@@ -1263,7 +1314,7 @@ CharacterModifier.TypeInfo.power = {
             reduction = tonumber(reduction) or 0
             if reduction > 0 then
                 for i,tier in ipairs(rollProperties.tiers) do
-                    local match = regex.MatchGroups(tier, "(?<damage>\\d+)\\s+(\\+\\s*\\d+d\\d+\\s+)?" .. g_tierDamageTypes .. "damage", {indexes = true})
+                    local match = RollPropertiesPowerTable.MatchFlatDamage(tier)
                     if match ~= nil then
                         local index = match.damage.index
                         local length = match.damage.length
@@ -1482,8 +1533,61 @@ CharacterModifier.TypeInfo.power = {
 
             tempCopy.resourceNumber = ExecuteGoblinScript(self:try_get("resourceCostAmount", "1"), creature:LookupSymbol(costSymbols), 0, "Override Resource Cost")
             local tok = dmhub.LookupToken(creature)
-            local costInfo = tempCopy:GetCost(tok)
-            
+            if tok == nil then
+                return options
+            end
+
+            --Re-price only the ability's own cost lines (resource and channeled). Start from the
+            --cost the cast already has, so improvement costs the player picked stay, and an action
+            --already paid for by an immediate-action grant is not charged again.
+            local symbols = options.symbols or {}
+            local costOptions = {charges = symbols.charges, mode = symbols.mode}
+            local repriced = tempCopy:GetCost(tok, table.shallow_copy(costOptions))
+            if ability.usesSpellSlots then
+                --Spell.GetCost sets no abilityResourceCost lines, so there is nothing to swap: use
+                --the re-priced cost whole.
+                options.costOverride = repriced
+                return options
+            end
+            local current = options.costOverride or ability:GetCost(tok, table.shallow_copy(costOptions))
+
+            --the re-priced ability lines. A new price of 0 has no resource line, so only the
+            --channeled one (if any) comes over.
+            local newEntries = {}
+            for _,entry in ipairs(repriced.details or {}) do
+                if entry.abilityResourceCost then
+                    newEntries[#newEntries+1] = entry
+                end
+            end
+
+            --Put the new lines where the old ones were; when there were none (the ability was
+            --free before the modifier), add them at the end.
+            local details = {}
+            local placed = false
+            for _,entry in ipairs(current.details or {}) do
+                if not entry.abilityResourceCost then
+                    details[#details+1] = entry
+                elseif not placed then
+                    for _,newEntry in ipairs(newEntries) do
+                        details[#details+1] = newEntry
+                    end
+                    placed = true
+                end
+            end
+            if not placed then
+                for _,newEntry in ipairs(newEntries) do
+                    details[#details+1] = newEntry
+                end
+            end
+
+            local costInfo = table.shallow_copy(current)
+            costInfo.details = details
+            --work out affordability again from the merged lines, the way GetCost does.
+            costInfo.canAfford = not (costInfo.outOfAmmo or costInfo.cannotMove)
+            for _,entry in ipairs(details) do
+                costInfo.canAfford = costInfo.canAfford and entry.canAfford ~= false
+            end
+
             options.costOverride = costInfo
 
             return options

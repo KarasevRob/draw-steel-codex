@@ -1286,11 +1286,16 @@ function ActivatedAbilityInvokeAbilityBehavior:CastInvoke(ability, casterToken, 
                     --player has even seen this prompt. Give the prompt a marker of its
                     --own, made now so the AI never sees a gap; AbilityInvocation:Invoke
                     --completes it on the player's machine.
-                    if symbols.aiActivityId ~= nil and target.token.playerControlled then
+                    --The AI's own casts carry no aiActivityId (only hero reactions to them
+                    --do), so use the action it is running now, and pass it on in the symbols
+                    --as above so whatever the player's cast sets off holds the AI too.
+                    local heldActivityId = symbols.aiActivityId or creature.GetAIActivityInProgress()
+                    if heldActivityId ~= nil and target.token.playerControlled then
                         local aiReactionId = dmhub.GenerateGuid()
-                        invocation.aiActivityId = symbols.aiActivityId
+                        symbols.aiActivityId = heldActivityId
+                        invocation.aiActivityId = heldActivityId
                         invocation.aiReactionId = aiReactionId
-                        target.token.properties:BeginPendingAIActivityReaction(symbols.aiActivityId, aiReactionId,
+                        target.token.properties:BeginPendingAIActivityReaction(heldActivityId, aiReactionId,
                             ability.name, "resolving")
                     end
 
@@ -1499,6 +1504,14 @@ function ActivatedAbilityInvokeAbilityBehavior:CastInvoke(ability, casterToken, 
 
                         if self.promptText ~= "" then
                             abilityClone.promptOverride = StringInterpolateGoblinScript(self.promptText, casterToken.properties:LookupSymbol{})
+                        end
+
+                        --runOnController hands the choice to the target's player. We get here when
+                        --that player is on this machine, so name the hero as the one who picks;
+                        --otherwise an AI-run invoker (a snare trap) would answer the hero's shift.
+                        if self.runOnController and target.token.playerControlled
+                                and abilityClone:try_get("promptDeciderId") == nil then
+                            abilityClone.promptDeciderId = target.token.charid
                         end
 
                         if self:try_get("hideSightlines", false) then
@@ -2095,6 +2108,8 @@ function ActivatedAbilityInvokeAbilityBehavior.ExecuteInvoke(invokerToken, abili
         --its targets. Consume the override immediately so it cannot leak into a
         --later invoke that shares the parent cast's options table.
         local abilityOverride = options.abilityOverride
+        local abilityOverrideMode = options.abilityOverrideMode
+        options.abilityOverrideMode = nil
         if abilityOverride ~= nil then
             options.abilityOverride = nil
             abilityClone = abilityOverride
@@ -2102,6 +2117,13 @@ function ActivatedAbilityInvokeAbilityBehavior.ExecuteInvoke(invokerToken, abili
             abilityClone._tmp_usedAsAbility = true
             abilityClone.invoker = invokerToken.properties
             installCastCallbacks(abilityClone)
+            --A chosen ability with modes (Ray of Wrath: Normal or Holy) is cast without
+            --asking for one, so it takes the handler's abilityOverrideMode, else its first.
+            --With no mode every behavior tied to a mode is skipped and it does nothing.
+            if abilityClone.multipleModes then
+                symbols = table.shallow_copy(symbols)
+                symbols.mode = tonumber(abilityOverrideMode) or 1
+            end
         end
 
         --The caster can be despawned while an AI prompt handler yields (Swordplay's

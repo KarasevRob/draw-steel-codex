@@ -1,5 +1,37 @@
 local mod = dmhub.GetModLoading()
 
+--Creature hooks let another mod change or react to creature rules (maximum Stamina, Stamina
+--changes, token refreshes) without replacing functions in this file. The table is kept across
+--reloads, so a mod's hooks survive whichever mod reloads first. Sets run in no fixed order.
+--- @class CreatureHookSet
+--- @field maxHitpoints? fun(creature: creature, maxStamina: number): number Adjusts maximum Stamina; return the new value. Each set adjusts the value the previous one returned.
+--- @field baseRecoveryValue? fun(creature: creature): number|nil Supplies the base Recovery Value, or nil to leave it alone. The first set to return a value wins.
+--- @field staminaChanged? fun(creature: creature, note: string|nil, staminaBefore: number, staminaAfter: number) Called after damage, healing or a direct Stamina change, with the Stamina before and after it. Can be called when nothing changed, so compare the two.
+--- @field refreshToken? fun(creature: creature, token: CharacterToken) Called on every token refresh.
+--- @field invalidate? fun(creature: creature) Called when the creature's remembered values are cleared.
+--- @field sharesStaminaBar? fun(creature: creature): boolean True when the creature's Stamina is shown somewhere else, to hide the token's own Stamina bar.
+
+--- Hook sets by the registering mod's own id. Register with CreatureHooks["myid"] = {...};
+--- registering the same id again replaces the old set.
+--- @type table<string, CreatureHookSet>
+CreatureHooks = rawget(_G, "CreatureHooks") or {}
+
+--- Calls one kind of creature hook on every registered set, passing on any extra arguments.
+--- @param hookName string
+--- @param creatureProps creature
+--- @param ... any
+local function RunCreatureHooks(hookName, creatureProps, ...)
+    if mod.unloaded then
+        return
+    end
+    for _, hookSet in pairs(CreatureHooks) do
+        local hook = hookSet[hookName]
+        if hook ~= nil then
+            hook(creatureProps, ...)
+        end
+    end
+end
+
 local function track(eventType, fields)
     if dmhub.GetSettingValue("telemetry_enabled") == false then
         return
@@ -176,10 +208,58 @@ function creature:Invalidate()
     self._tmp_highestCharacteristic = nil
     self._tmp_maxSurgeCount = nil
     self._tmp_creaturesize = nil
+
+    RunCreatureHooks("invalidate", self)
 end
 
+--A hot reload re-runs this file but not Creature.lua, so creature.MaxHitpoints may already be
+--this file's wrapper. Each wrapper is recorded against the function it wraps; following the
+--record back to the real base keeps it to one wrapper.
+--- @type table<function, function>
+g_mcdmMaxHitpointsWrapped = rawget(_G, "g_mcdmMaxHitpointsWrapped") or setmetatable({}, { __mode = "k" })
+
 local g_creatureSingleMaxHitpoints = creature.MaxHitpoints
-function creature.MaxHitpoints(self, modifiers)
+while g_mcdmMaxHitpointsWrapped[g_creatureSingleMaxHitpoints] ~= nil do
+    g_creatureSingleMaxHitpoints = g_mcdmMaxHitpointsWrapped[g_creatureSingleMaxHitpoints]
+end
+
+--Minions being relinked to their squad right now (see EnsureMinionSquadLinked), so a
+--Stamina read made during the relink cannot start a second one for the same minion.
+--- @type table<creature, boolean>
+local g_relinkingMinionSquad = setmetatable({}, { __mode = "k" })
+
+--- A minion's Stamina is its squad's pool, found through _tmp_minionSquad. The engine nils
+--- every _tmp_ field (each checkpoint restore, aura rebuilds) and the link only comes back
+--- in the minion's own RefreshToken. A read in between counted the squad's whole damage
+--- against one minion's Stamina, so a damaged squad read as dead and conditions it
+--- sustained ended: a rewind dropped the heroes it had grabbed (ZXZK8PTU). Relinks now.
+--- Only minions on the board: the engine never refreshes an off-map or killed one, so
+--- those keep reading as they always have.
+--- @param self creature
+local function EnsureMinionSquadLinked(self)
+    if self:has_key("_tmp_minionSquad") or g_relinkingMinionSquad[self] then
+        return
+    end
+    local token = dmhub.LookupToken(self)
+    if token == nil or (not token.valid) or (not token.onBoard) then
+        return
+    end
+    g_relinkingMinionSquad[self] = true
+    local ok, err = pcall(self.RefreshSquadInfo, self, token, true)
+    g_relinkingMinionSquad[self] = nil
+    if not ok then
+        error(err, 0)
+    end
+end
+
+--- The work behind creature:MaxHitpointsWithoutHooks below.
+--- @param self creature
+--- @param modifiers nil|CharacterModifier[]
+--- @return number
+local function MaxHitpointsWithoutHooks(self, modifiers)
+    if (not mod.unloaded) and self.minion then
+        EnsureMinionSquadLinked(self)
+    end
     if (not mod.unloaded) and self.minion and self:has_key("_tmp_minionSquad") then
         local squad = self:MinionSquad()
         if squad ~= nil then
@@ -190,6 +270,29 @@ function creature.MaxHitpoints(self, modifiers)
 
     return g_creatureSingleMaxHitpoints(self, modifiers)
 end
+
+--- Maximum Stamina before any creature hook adjusts it: a minion squad's pool, or the
+--- creature's own maximum.
+--- @param modifiers nil|CharacterModifier[]
+--- @return number
+function creature:MaxHitpointsWithoutHooks(modifiers)
+    return MaxHitpointsWithoutHooks(self, modifiers)
+end
+
+function creature.MaxHitpoints(self, modifiers)
+    --Call this file's own copy: after a reload, self:MaxHitpointsWithoutHooks would find the newly loaded version instead.
+    local maxStamina = MaxHitpointsWithoutHooks(self, modifiers)
+    if mod.unloaded then
+        return maxStamina
+    end
+    for _, hookSet in pairs(CreatureHooks) do
+        if hookSet.maxHitpoints ~= nil then
+            maxStamina = hookSet.maxHitpoints(self, maxStamina)
+        end
+    end
+    return maxStamina
+end
+g_mcdmMaxHitpointsWrapped[creature.MaxHitpoints] = g_creatureSingleMaxHitpoints
 
 function creature:SingleMinionMaxStamina()
     return g_creatureSingleMaxHitpoints(self)
@@ -1113,6 +1216,8 @@ function creature:RefreshToken(token)
             self._tmp_givesCover = givesCover > 0
         end
     end
+
+    RunCreatureHooks("refreshToken", self, token)
 end
 
 function creature:MarkTurnSkipped(initiativeid)
@@ -1375,7 +1480,8 @@ end
 
 --- Refresh info about the squad.
 --- @param token CharacterToken
-function creature:RefreshSquadInfo(token)
+--- @param skipHud? boolean true to leave the squad HUD alone (a relink from a Stamina read).
+function creature:RefreshSquadInfo(token, skipHud)
     if not self.minion then
         return
     end
@@ -1495,7 +1601,7 @@ function creature:RefreshSquadInfo(token)
                         --done, returns straight away, and leaves squad.tokens half-built.
                         --Every squad-wide count reads that table, so the squad collapses.
                         self._tmp_minionSquad.updateid = nil
-                        self:RefreshSquadInfo(token)
+                        self:RefreshSquadInfo(token, skipHud)
                         return
                     end
 
@@ -1567,7 +1673,7 @@ function creature:RefreshSquadInfo(token)
         end
     end
 
-    if self._tmp_minionSquad.tokens[1] ~= nil and self._tmp_minionSquad.tokens[1].charid == token.charid then
+    if (not skipHud) and self._tmp_minionSquad.tokens[1] ~= nil and self._tmp_minionSquad.tokens[1].charid == token.charid then
         local onCurrentFloor = false
         local curFloor = dmhub.floorid
         for _, tok in ipairs(self._tmp_minionSquad.tokens) do
@@ -3527,6 +3633,16 @@ creature.RegisterSymbol {
 --- Use this wherever the base value is needed instead of repeating the calculation.
 --- @return number
 function creature:BaseRecoveryValue()
+    if not mod.unloaded then
+        for _, hookSet in pairs(CreatureHooks) do
+            if hookSet.baseRecoveryValue ~= nil then
+                local hookValue = hookSet.baseRecoveryValue(self)
+                if hookValue ~= nil then
+                    return hookValue
+                end
+            end
+        end
+    end
     return math.floor(self:MaxHitpoints() / 3)
 end
 
@@ -6002,6 +6118,9 @@ end
 --hitpoints handling overridden. We include handling of minions.
 local g_creatureCurrentHitpoints = creature.CurrentHitpoints
 function creature.CurrentHitpoints(self)
+    if (not mod.unloaded) and self.minion then
+        EnsureMinionSquadLinked(self)
+    end
     if (not mod.unloaded) and self.minion and self:has_key("_tmp_minionSquad") then
         local damage_taken = self._tmp_minionSquad.damage_taken or 0
         local maxhp = self:MaxHitpoints()
@@ -6021,6 +6140,10 @@ function creature.SetCurrentHitpoints(self, amount, note)
         return
     end
 
+    --without the link this would write one minion's damage instead of the squad's.
+    if (not mod.unloaded) and self.minion then
+        EnsureMinionSquadLinked(self)
+    end
     if (not mod.unloaded) and self.minion and self:has_key("_tmp_minionSquad") then
         local token = dmhub.LookupToken(self)
         if token ~= nil then
@@ -6060,6 +6183,38 @@ function creature.SetCurrentHitpoints(self, amount, note)
     end
 
     g_creatureSetCurrentHitpoints(self, amount, note)
+end
+
+--How many TakeDamage or Heal calls each creature is inside right now. A minion's damage and
+--healing go through SetCurrentHitpoints, which must not report the same change a second time.
+--- @type table<creature, integer>
+local g_staminaHooksMuted = setmetatable({}, { __mode = "k" })
+
+--- Calls fn(creatureProps, ...) with this creature's staminaChanged hooks held back, so the
+--- caller can report the whole change once. Errors still come through.
+--- @param fn function
+--- @param creatureProps creature
+--- @param ... any
+local function CallWithStaminaHooksMuted(fn, creatureProps, ...)
+    g_staminaHooksMuted[creatureProps] = (g_staminaHooksMuted[creatureProps] or 0) + 1
+    local ok, err = pcall(fn, creatureProps, ...)
+    local depth = g_staminaHooksMuted[creatureProps] - 1
+    g_staminaHooksMuted[creatureProps] = cond(depth > 0, depth, nil)
+    if not ok then
+        error(err, 0)
+    end
+end
+
+--The function above has several early returns, so the hook is called from this wrapper to cover all of them.
+local g_creatureSetCurrentHitpointsBeforeHooks = creature.SetCurrentHitpoints
+function creature.SetCurrentHitpoints(self, amount, note)
+    if g_staminaHooksMuted[self] ~= nil then
+        g_creatureSetCurrentHitpointsBeforeHooks(self, amount, note)
+        return
+    end
+    local staminaBefore = self:CurrentHitpoints()
+    g_creatureSetCurrentHitpointsBeforeHooks(self, amount, note)
+    RunCreatureHooks("staminaChanged", self, note, staminaBefore, self:CurrentHitpoints())
 end
 
 --creature.temporary_hitpoints_source (declared in Creature.lua) is the tokenid of whoever
@@ -7217,18 +7372,6 @@ function creature.TakeDamage(self, amount, note, info)
                 end
             end
         end
-        --History records a hit on a squad like any other: the damage the shared
-        --pool took, on the cast's row or as a damage line of its own. Without
-        --this, a hit that killed no minion left no record at all.
-        GameSystem.NotifyPlayObservers("damage", self, {
-            landed = amount,
-            lost = amount,
-            raw = eventArg.rawdamage,
-            damagetype = eventArg.damagetype,
-            source = info.sourcedescription or note,
-            cast = info.cast,
-            startofturn = info.startofturn,
-        })
 
         if (not info.doesNotTrigger) and amount > 0 then
             print("LOSEHITPOINTS:: DO LOSE", info.doesNotTrigger)
@@ -7748,6 +7891,14 @@ function creature.TakeDamage(self, amount, note, info)
     }
 end
 
+--The function above has several early returns, so the hook is called from this wrapper to cover all of them.
+local g_creatureTakeDamageBeforeHooks = creature.TakeDamage
+function creature.TakeDamage(self, amount, note, info)
+    local staminaBefore = self:CurrentHitpoints()
+    CallWithStaminaHooksMuted(g_creatureTakeDamageBeforeHooks, self, amount, note, info)
+    RunCreatureHooks("staminaChanged", self, note, staminaBefore, self:CurrentHitpoints())
+end
+
 --Aura bonuses to Recovery Value (e.g. Blessing of Life) are folded into the heal silently,
 --so post a record-only log card for each one, showing the aura's caster.
 function creature:LogRecoveryBonuses()
@@ -7840,7 +7991,7 @@ local g_creatureHeal = creature.Heal
 function creature.Heal(self, amount, note)
     local before = self:CurrentHitpoints()
     local wasWinded = self:IsWinded()
-    g_creatureHeal(self, amount, note)
+    CallWithStaminaHooksMuted(g_creatureHeal, self, amount, note)
     local regained = self:CurrentHitpoints() - before
     if regained > 0 then
         local recovered = nil
@@ -7851,6 +8002,7 @@ function creature.Heal(self, amount, note)
         end
         GameSystem.NotifyPlayObservers("heal", self, regained, note, recovered)
     end
+    RunCreatureHooks("staminaChanged", self, note, before, self:CurrentHitpoints())
 end
 
 function creature.SetStaminaDirect(self, amount, note)
@@ -9144,6 +9296,9 @@ function creature:EndCombat()
     self:RemoveMatchingOngoingEffects(function(ongoingEffect)
         return ongoingEffect.removeOnEoEOrDying or ongoingEffect.removeOnEoE
     end, "endofencounter")
+
+    --the combat's round timers are over now the queue is hidden.
+    self:ClearLapsedOngoingEffects("endofencounter")
 
     self:RemoveMatchingCondition(function(condition)
         return condition.duration == "eoe"

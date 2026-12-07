@@ -920,6 +920,29 @@ for _, w in ipairs(orphanLock.warnings) do
 end
 check(sawOrphanLock, "a locked entry nothing unlocks warns")
 
+--a "When ...: unlock X" line under the montage heading counts as unlocking X,
+--and one naming no locked entry warns like any other unlock.
+do
+local whenUnlock = EncounterScript.Parse(table.concat({
+    "# Narrative: The Gate", "", "## At the Gate", "",
+    "Choose together: How do you get in?", "",
+    "### Bribe the guard", "", "### Climb the wall", "",
+    "# Montage: Inside", "",
+    "When the party chose \"Bribe the guard\": unlock Ask the Guard",
+    "When the party chose \"Climb the wall\": unlock Nobody At All", "",
+    "## Round 1", "",
+    "## Opportunity: Ask the Guard (Locked)", "",
+    "### Question him", "|Ask: Presence", "|You fail at the test", "|+1 malice", "|+2 malice",
+}, string.char(10)))
+local whenOrphan, whenBadName = false, false
+for _, w in ipairs(whenUnlock.warnings) do
+    if string.find(w, "is (Locked) but nothing unlocks it", 1, true) then whenOrphan = true end
+    if string.find(w, "Nobody At All", 1, true) and string.find(w, "names no '(Locked)'", 1, true) then whenBadName = true end
+end
+check(not whenOrphan, "a When-line unlock counts as unlocking the entry")
+check(whenBadName, "a When-line unlock that names nothing warns")
+end
+
 --- standing edges and banes: "Edge on <option>" -----------------------------
 
 local function ModOf(text)
@@ -3359,6 +3382,23 @@ end)()
     check(script.beats[1].setup[1].kind == "herolevel" and EncounterScript.FindHeroLevel(script) == 4, "Hero Level: 4 on the encounter beat")
     local bad = EncounterScript.Parse("# Encounter" .. NL .. NL .. "Level: very hard" .. NL .. NL .. "[[encounter]]" .. NL)
     check(#bad.warnings > 0 and bad.beats[1].setup[1].kind == "unknown" and EncounterScript.FindHeroLevel(bad) == 1, "a Level line with no Level warns and leaves Level 1")
+end)()
+
+--- "Minimum Victories:" under "# Encounter": the Victories heroes count as having in the fight.
+;(function()
+    local NL = string.char(10)
+    local P = EncounterScript.ParseMinimumVictoriesInstruction
+    local ins = P("2")
+    check(ins ~= nil and ins.kind == "minvictories" and ins.count == 2, "Minimum Victories: 2")
+    check((P("3 Victories") or {}).count == 3, "the first number is the count")
+    check(P("16") == nil and P("lots") == nil, "out of range or no number is not a count")
+    local none = EncounterScript.Parse("# Encounter" .. NL .. NL .. "[[encounter]]" .. NL)
+    check(EncounterScript.FindMinimumVictories(none) == 0, "no line means no minimum")
+    local script = EncounterScript.Parse("# Encounter" .. NL .. NL .. "Level: 2" .. NL .. "Minimum Victories: 2" .. NL .. NL .. "[[encounter]]" .. NL)
+    check(#script.warnings == 0, "a Minimum Victories line parses clean: " .. table.concat(script.warnings, " | "))
+    check(EncounterScript.FindMinimumVictories(script) == 2 and EncounterScript.FindHeroLevel(script) == 2, "Minimum Victories: 2 beside Level: 2")
+    local bad = EncounterScript.Parse("# Encounter" .. NL .. NL .. "Minimum Victories: some" .. NL .. NL .. "[[encounter]]" .. NL)
+    check(#bad.warnings > 0 and EncounterScript.FindMinimumVictories(bad) == 0, "a Minimum Victories line with no number warns")
 end)()
 
 --- "Consequence:" under "# Encounter": what happens to a hero who dies.

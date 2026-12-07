@@ -1245,7 +1245,8 @@ local function ShowMovementDiagram(token, path, label, alternates, damages, text
 end
 
 --Flight wheel: while a creature that is flying, or can fly and is walking, picks where an
---ability's pathfound move or shift (Advance, Disengage and the like) ends, the mouse wheel sets how far above or
+--ability's pathfound move or shift (Advance, Disengage and the like) or willing straight-line
+--move (Charge and the rushes) ends, the mouse wheel sets how far above or
 --below its current altitude the move ends, as it does when dragging the token (a walker
 --takes off for a move that ends in the air). The hover handler turns it on for such a
 --pick (active), the poller panel inside the ability controller reads the wheel, and the
@@ -1300,6 +1301,55 @@ InputHint.Register{
         return props:IsFlying() or (props:CanFly() and props:CurrentMoveType() == "walk")
     end,
 }
+
+--- Whether the flight wheel applies to a straight-line pick: a creature that can dial, on a
+--- willing walk or shift along the line (a Charge or rush). Not a push, pull or slide, and not
+--- a charge that may jump (its own planner lands it on the ground).
+--- @param markOptions table from StraightMoveArrowOptions
+--- @param hasCharge boolean StraightMoveArrowOptions added charge-jump options
+--- @return boolean
+function DrawSteelActionBar._flight.AppliesToStraightMove(markOptions, hasCharge)
+    return (not hasCharge) and markOptions.forced ~= true
+        and (markOptions.movementType == "walk" or markOptions.movementType == "shift")
+        and DrawSteelActionBar._flight.CreatureCanDial()
+end
+
+--- Start previewing a move: a new ability starts the dial again at 0, the wheel is on only
+--- when it applies, and the result is the absolute altitude to ask the engine for (nil while
+--- the dial is at the creature's own altitude).
+--- @param applies boolean
+--- @return nil|integer
+function DrawSteelActionBar._flight.BeginPreview(applies)
+    local flight = DrawSteelActionBar._flight
+    if flight.ability ~= g_currentAbility then
+        flight.ability = g_currentAbility
+        flight.offset = 0
+    end
+    flight.active = applies
+    if applies and flight.offset ~= 0 then
+        ---@cast g_token -nil
+        return g_token.loc.altitude + flight.offset
+    end
+    return nil
+end
+
+--- Finish previewing a move. The engine clamps the climb to the ground and ceiling at the
+--- destination; after a wheel turn, take the altitude the move ends at as the dial, so turns
+--- past the ground or ceiling are not banked. The cast reads the altitude from the symbols.
+--- @param requested nil|integer from BeginPreview
+--- @param endAltitude nil|integer where the previewed move ends; nil to leave the dial as it is
+function DrawSteelActionBar._flight.EndPreview(requested, endAltitude)
+    local flight = DrawSteelActionBar._flight
+    g_currentSymbols.flightAltitude = nil
+    if requested ~= nil then
+        if endAltitude ~= nil and flight.adjusted then
+            ---@cast g_token -nil
+            flight.offset = endAltitude - g_token.loc.altitude
+        end
+        g_currentSymbols.flightAltitude = endAltitude or requested
+    end
+    flight.adjusted = false
+end
 
 --- Turn the flight wheel off and forget the dialed height (the cast ended or was cancelled).
 function DrawSteelActionBar._flight.Reset()
@@ -2920,6 +2970,11 @@ local OVERVIEW_FOOTER_RULES = {
     {
         selectors = { "abilityInfoLabel", "acted" },
         color = "#8a8a8a",
+    },
+    --A reducer's "only affordable if" hint: gold, so it reads as a way in rather than a refusal.
+    {
+        selectors = { "abilityInfoLabel", "needsReducer" },
+        color = "#E9B86F",
     },
     {
         selectors = { "overviewActionType", "acted" },
@@ -4702,6 +4757,10 @@ local function AbilityHeading(args)
     --expended style with "Not your turn" so they can still read the ability.
     local m_offTurn = false
 
+    --True when, under strict rules, the player can only afford this ability through a
+    --cost reducer (e.g. sacrificing minions). Pressing it opens the reducer's step first.
+    local m_needsReducer = false
+
     --True when the filter suppressing this ability asks for enemy sight-line
     --arrows on hover (sightlines = true on the abilityFilters entry).
     local m_sightlineFilter = false
@@ -5183,55 +5242,21 @@ local function AbilityHeading(args)
                 end
 
                     print("MENU:: HIGHLIGHT")
-                -- Collect applicable ability improvements from the caster.
-                m_activeImprovements = {}
-                if casterToken ~= nil then
-                    for _, activeMod in ipairs(casterToken.properties:GetActiveModifiers()) do
-                        if activeMod.mod.behavior == "abilityimprovement" then
-                            local improvMod = activeMod.mod
-                            local passes = true
-
-                            -- Keyword filter: if any keywords set, ability must have at least one match.
-                            local keywords = improvMod:try_get("keywords", {})
-                            local hasKeywords = false
-                            for _ in pairs(keywords) do hasKeywords = true; break end
-                            if hasKeywords then
-                                local abilityMatch = false
-                                for keyword, _ in pairs(keywords) do
-                                    if ability.keywords ~= nil and ability.keywords[keyword] then
-                                        abilityMatch = true
-                                        break
-                                    end
-                                end
-                                if not abilityMatch then passes = false end
-                            end
-
-                            -- Ability condition filter.
-                            if passes then
-                                local abilityFilter = improvMod:try_get("abilityFilter", "")
-                                if abilityFilter ~= "" then
-                                    local symbols = casterToken.properties:LookupSymbol{ability = ability}
-                                    passes = GoblinScriptTrue(ExecuteGoblinScript(abilityFilter, symbols, 1, "Ability improvement filter"))
-                                end
-                            end
-
-                            if passes then
-                                m_activeImprovements[#m_activeImprovements + 1] = {
-                                    mod = improvMod,
-                                    checked = false,
-                                }
-                            end
-                        end
-                    end
-                end
+                m_activeImprovements = DrawSteelActionBar.CollectAbilityImprovements(casterToken, ability)
+                local reducers = ActivatedAbility.CostReducerOffers(casterToken, ability)
                 CharacterPanel.HighlightAbilitySection{
                     ability = ability,
                     caster = casterToken,
                     section = "target",
                     improvements = m_activeImprovements,
+                    reducers = reducers,
                 }
 
                 g_abilityController:FireEventTree("beginCasting", ability, { targets = args.targets, cast = args.cast, symbols = args.symbols, fromui = true })
+
+                if m_needsReducer then
+                    DrawSteelActionBar._costReducers.StartForced(reducers)
+                end
             end
 
             local casterToken = CasterToken()
@@ -5362,7 +5387,23 @@ local function AbilityHeading(args)
                         end
                     end
 
-                    SetCannotAfford(cannotAfford, not costInfo.canAfford)
+                    --If a cost reducer (e.g. sacrificing minions) could make this affordable, the card says so.
+                    --Under strict rules the press is then allowed, but it opens the reducer's step first.
+                    local reducerText = nil
+                    local reducerCaster = CasterToken(ability)
+                    if not costInfo.canAfford and reducerCaster ~= nil then
+                        local covered, text = DrawSteelActionBar._costReducers.CanCover(reducerCaster, ability, costInfo)
+                        if covered then
+                            reducerText = text
+                        end
+                    end
+                    m_needsReducer = reducerText ~= nil and StrictActionEconomyEnforced()
+                    if m_needsReducer then
+                        cannotAfford = false
+                    end
+                    element:SetClass("needsReducer", reducerText ~= nil)
+
+                    SetCannotAfford(cannotAfford, not costInfo.canAfford and not m_needsReducer)
 
                     --offTurn is its own class (styled like expended in
                     --AbilityStyles) so it clears cleanly when a pooled chip is
@@ -5371,6 +5412,11 @@ local function AbilityHeading(args)
                     resultPanel:SetClassTree("offTurn", m_offTurn)
                     if m_offTurn then
                         element.text = "Not your turn"
+                        return
+                    end
+
+                    if reducerText ~= nil then
+                        element.text = reducerText
                         return
                     end
 
@@ -10047,20 +10093,39 @@ end
 -- Proximity Targeting: once a target is chosen, the next one is measured from
 -- the first target (or, with Proximity Chain, the last target chosen) at the
 -- proximity range, for range and line of effect alike. Returns that token and
--- range, or nil while targets are still measured from the caster.
--- Pass a target that is already chosen and you get nil: it keeps the origin it
--- was picked against. Defined on DrawSteelActionBar rather than as a local
--- because this file has hit Lua's limit of 200 locals.
+-- range, or nil when the target is measured from the caster: no target chosen yet,
+-- or targetToken is the first one chosen.
+-- A target already chosen is measured by its place in the list: the first from the
+-- caster, the rest from the first target (with a chain, from the target just before
+-- it). So after a deselect the others re-link to whoever now comes first or just
+-- before them.
+-- Defined on DrawSteelActionBar rather than as a local because this file has hit
+-- Lua's limit of 200 locals.
 function DrawSteelActionBar.ProximityTargetingOrigin(ability, casterToken, targetToken)
     if ability == nil or casterToken == nil or not ability.proximityTargeting or g_firstTarget == nil then
         return nil
     end
-    if targetToken ~= nil and list_contains(g_targetsChosen, targetToken.id) then
-        return nil
-    end
 
+    local chain = ability:try_get("proximityChain")
     local originId = g_firstTarget
-    if ability:try_get("proximityChain") and #g_targetsChosen > 0 then
+    --where the target first appears in the chosen list (a target can be picked twice).
+    local position = nil
+    if targetToken ~= nil then
+        for index, chosenId in ipairs(g_targetsChosen) do
+            if chosenId == targetToken.id then
+                position = index
+                break
+            end
+        end
+    end
+    if position ~= nil then
+        if position == 1 then
+            return nil
+        end
+        if chain then
+            originId = g_targetsChosen[position - 1]
+        end
+    elseif chain and #g_targetsChosen > 0 then
         originId = g_targetsChosen[#g_targetsChosen]
     end
     local originToken = dmhub.GetTokenById(originId)
@@ -10288,10 +10353,12 @@ local function ReplaceTargetLineOfSightRays(rays, ability, range)
     m_targetLineOfSightRays = t
 end
 
-local function RemoveLineOfSightRaysTargetingToken(tokenid)
+--Removes the arrows to a deselected target. With includeArrowsFromIt, also the arrows that
+--start at it: under proximity targeting a later target's arrow is drawn from an earlier one.
+local function RemoveLineOfSightRaysForToken(tokenid, includeArrowsFromIt)
     local destroyKeys = {}
     for key, ray in pairs(m_targetLineOfSightRays) do
-        if string.ends_with(key, tokenid) then
+        if string.ends_with(key, tokenid) or (includeArrowsFromIt and string.starts_with(key, tokenid .. "-")) then
             ray:DestroyLineOfSight()
             destroyKeys[#destroyKeys + 1] = key
         end
@@ -10299,6 +10366,61 @@ local function RemoveLineOfSightRaysTargetingToken(tokenid)
 
     for _, key in ipairs(destroyKeys) do
         m_targetLineOfSightRays[key] = nil
+    end
+end
+
+--- Draws the current ability's arrow to targetToken from where the target is measured:
+--- the caster (or a casting-origin relay closer to the target), or under proximity
+--- targeting the earlier target it is measured from, at the proximity range.
+--- Defined on DrawSteelActionBar rather than as a local because this file has hit
+--- Lua's limit of 200 locals.
+--- @param targetToken CharacterToken
+--- @param range number the ability's range, used when the arrow starts at the caster
+--- @return nil|LuaTargetingMarkers ray
+--- @return CharacterToken originToken where the arrow starts
+function DrawSteelActionBar.MarkTargetArrow(targetToken, range)
+    local originToken = ResolveArrowOrigin(g_currentAbility, g_token, targetToken)
+    local proximityOrigin, proximityRange = DrawSteelActionBar.ProximityTargetingOrigin(g_currentAbility, g_token, targetToken)
+    if proximityOrigin ~= nil then
+        originToken = proximityOrigin
+        range = proximityRange or range
+    end
+    local ray = dmhub.MarkLineOfSight(originToken, targetToken, originToken.properties:GetPierceWalls(), GetArrowColor(g_currentAbility, g_token, targetToken), EffectiveArrowRange(originToken, targetToken, range, g_currentAbility))
+    if ray ~= nil then
+        AddModifierLabelsToMarker(ray, g_token, targetToken, g_currentAbility, range, originToken, proximityOrigin ~= nil)
+    end
+    return ray, originToken
+end
+
+--After a proximity target is deselected, the targets that were measured from it are
+--measured from another one and have lost their arrow. This draws a new arrow, from
+--where each is now measured, for every chosen target left without one.
+--Defined on DrawSteelActionBar rather than as a local because this file has hit
+--Lua's limit of 200 locals.
+function DrawSteelActionBar.RedrawProximityArrows()
+    if g_token == nil or not g_token.valid or g_currentAbility == nil then
+        return
+    end
+    local range = g_currentAbility:GetRange(g_token.properties, g_currentSymbols)
+    for _, tokenid in ipairs(g_targetsChosen) do
+        local hasArrow = false
+        for key, _ in pairs(m_targetLineOfSightRays) do
+            if string.ends_with(key, "-" .. tokenid) then
+                hasArrow = true
+                break
+            end
+        end
+        local targetToken = dmhub.GetTokenById(tokenid)
+        if not hasArrow and targetToken ~= nil and targetToken.valid then
+            --The caster as the first target is measured from itself: there is no arrow to draw.
+            local measuredFromItself = tokenid == g_token.charid and DrawSteelActionBar.ProximityTargetingOrigin(g_currentAbility, g_token, targetToken) == nil
+            if not measuredFromItself then
+                local ray, originToken = DrawSteelActionBar.MarkTargetArrow(targetToken, range)
+                if ray ~= nil then
+                    SetTargetLineOfSightRayForKey(string.format("%s-%s", originToken.charid, tokenid), ray)
+                end
+            end
+        end
     end
 end
 
@@ -10628,6 +10750,285 @@ function DrawSteelActionBar._castingTriggerCards.CreatePanel()
     return panel
 end
 
+--- The caster's ability improvements that apply to this ability, each unchecked,
+--- for the ability card's improvement pills.
+--- @param casterToken nil|CharacterToken
+--- @param ability ActivatedAbility
+--- @return {mod: CharacterModifier, checked: boolean}[]
+function DrawSteelActionBar.CollectAbilityImprovements(casterToken, ability)
+    local result = {}
+    if casterToken ~= nil then
+        for _, activeMod in ipairs(casterToken.properties:GetActiveModifiers()) do
+            if activeMod.mod.behavior == "abilityimprovement" then
+                local improvMod = activeMod.mod
+                local passes = true
+
+                -- Keyword filter: if any keywords set, ability must have at least one match.
+                local keywords = improvMod:try_get("keywords", {})
+                local hasKeywords = false
+                for _ in pairs(keywords) do hasKeywords = true; break end
+                if hasKeywords then
+                    local abilityMatch = false
+                    for keyword, _ in pairs(keywords) do
+                        if ability.keywords ~= nil and ability.keywords[keyword] then
+                            abilityMatch = true
+                            break
+                        end
+                    end
+                    if not abilityMatch then passes = false end
+                end
+
+                -- Ability condition filter.
+                if passes then
+                    local abilityFilter = improvMod:try_get("abilityFilter", "")
+                    if abilityFilter ~= "" then
+                        local symbols = casterToken.properties:LookupSymbol{ability = ability}
+                        passes = GoblinScriptTrue(ExecuteGoblinScript(abilityFilter, symbols, 1, "Ability improvement filter"))
+                    end
+                end
+
+                if passes then
+                    result[#result + 1] = {
+                        mod = improvMod,
+                        checked = false,
+                    }
+                end
+            end
+        end
+    end
+    return result
+end
+
+--Cost reducers (see ActivatedAbility.RegisterCostReducer): the ability card shows a
+--pill for each reducer that applies to the cast. Pressing it puts the cast on hold for
+--a map targeting step with the reducer's own ability (pick, Confirm), then reopens the
+--ability with its heroic resource cost lowered. The reducer's price (e.g. minions
+--dying) is paid only once the ability resolves and has paid its cost.
+--Kept on a table, not in locals: this file's main chunk is at Lua's 200-local limit.
+--- @class ActionBarCostReducers
+--- @field choosing nil|{guid: string, state: table, states: CostReducerStates, confirmed: boolean} the targeting step in progress.
+--- @field pending nil|{id: string, states: CostReducerStates} reducers to resolve when the reopened cast finishes.
+DrawSteelActionBar._costReducers = { choosing = nil, pending = nil }
+
+--- Whether this ability is affordable only because a reducer could lower its cost.
+--- True when the heroic resource cost is the only thing the caster can't pay and the
+--- reducers' best discount would cover it. Strict rules then let a player start it.
+--- @param casterToken CharacterToken
+--- @param ability ActivatedAbility
+--- @param costInfo table the ability's cost, as GetCost returns it.
+--- @return boolean covered
+--- @return string|nil text the hint for the ability card, when covered.
+function DrawSteelActionBar._costReducers.CanCover(casterToken, ability, costInfo)
+    if #ActivatedAbility.CostReducers == 0 or costInfo.canAfford then
+        return false
+    end
+    for _, entry in ipairs(costInfo.details or {}) do
+        if not entry.canAfford and entry.cost ~= CharacterResource.heroicResourceId then
+            return false
+        end
+    end
+    local states = ActivatedAbility.CostReducerOffers(casterToken, ability)
+    local most = ActivatedAbility.CostReducerDiscount(states, true)
+    if most <= 0 then
+        return false
+    end
+    --Only the heroic resource matters here: everything else was affordable above.
+    for _, entry in ipairs(ability:GetCost(casterToken, { costdiscount = most }).details or {}) do
+        if entry.cost == CharacterResource.heroicResourceId and not entry.canAfford then
+            return false
+        end
+    end
+    --The card's hint comes from the first reducer that can help.
+    for _, state in ipairs(states) do
+        if state.reducer.MaxDiscount(state) > 0 and state.reducer.needsText ~= nil then
+            return true, state.reducer.needsText
+        end
+    end
+    return true, "Reduce the cost to afford"
+end
+
+--- Starts a cast that the player can only afford with a reducer: goes straight to
+--- the first useful reducer's targeting step. Escaping it cancels the whole cast.
+--- @param states CostReducerStates the cast's reducer states.
+function DrawSteelActionBar._costReducers.StartForced(states)
+    states.forced = true
+    for _, state in ipairs(states) do
+        if state.reducer.MaxDiscount(state) > 0 then
+            DrawSteelActionBar._costReducers.StartChoosing(state, states)
+            return
+        end
+    end
+end
+
+--- Pressed on a reducer's pill: puts the cast on hold and starts the reducer's map
+--- targeting step, starting from its current choices.
+--- @param state table the reducer state whose pill was pressed.
+--- @param states CostReducerStates all of the cast's reducer states, to reopen the cast with.
+function DrawSteelActionBar._costReducers.StartChoosing(state, states)
+    local casterToken = state.casterToken
+    if casterToken == nil or not casterToken.valid then
+        return
+    end
+    local chooser = state.reducer.ChooserAbility(state)
+    if chooser == nil then
+        return
+    end
+
+    local choosing = { guid = chooser.guid, state = state, states = states, confirmed = false }
+    DrawSteelActionBar._costReducers.choosing = choosing
+    --Remember the cast's mode and channeled amount: reopening it starts from mode 1.
+    if g_currentAbility ~= nil then
+        states.mode = g_currentSymbols.mode
+        states.charges = g_currentSymbols.charges
+    end
+    if g_abilityController ~= nil then
+        g_abilityController:FireEvent("cancelCasting")
+    end
+    gamehud.actionBarPanel:FireEventTree("invokeAbility", casterToken, chooser, {}, {
+        --Runs when the step ends, by Confirm or by Escape. Reopen the ability on the
+        --next frame, once the step's own cleanup has finished. Escaping a forced
+        --step drops the cast: the player couldn't afford it without the reducer.
+        oncancel = function()
+            dmhub.Schedule(0.05, function()
+                if mod.unloaded then
+                    return
+                end
+                DrawSteelActionBar._costReducers.choosing = nil
+                if states.forced and not choosing.confirmed then
+                    return
+                end
+                DrawSteelActionBar._costReducers.Resume(states)
+            end)
+        end,
+    }, { targets = state.reducer.Preset(state) })
+end
+
+--- True while ability is a reducer's targeting step. Targeting uses it to skip the
+--- "cannot target objects" markers: only the reducer's own targets matter here.
+--- @param ability nil|ActivatedAbility
+--- @return boolean
+function DrawSteelActionBar._costReducers.IsChooser(ability)
+    local choosing = DrawSteelActionBar._costReducers.choosing
+    return choosing ~= nil and ability ~= nil and ability.guid == choosing.guid
+end
+
+--- Called just before the action bar casts. When the cast is a reducer's targeting
+--- step, hands the targets to the reducer instead of casting, and returns true.
+--- @param ability ActivatedAbility the ability about to be cast.
+--- @param targets AbilityTarget[]
+--- @return boolean
+function DrawSteelActionBar._costReducers.InterceptCast(ability, targets)
+    local choosing = DrawSteelActionBar._costReducers.choosing
+    if choosing == nil or not DrawSteelActionBar._costReducers.IsChooser(ability) then
+        return false
+    end
+    choosing.state.reducer.SetChoices(choosing.state, targets)
+    choosing.confirmed = true
+    return true
+end
+
+--- Reopens the held ability after a targeting step, the way the action bar menu opens
+--- it, with its pills showing the choices and the cost lowered.
+--- @param states CostReducerStates the cast's reducer states.
+function DrawSteelActionBar._costReducers.Resume(states)
+    local first = states[1]
+    if first == nil or g_abilityController == nil then
+        return
+    end
+    local casterToken = first.casterToken
+    local ability = first.ability
+    if casterToken == nil or not casterToken.valid then
+        return
+    end
+
+    --The discount rides along in the cast's symbols. The id lets the finished cast find
+    --these reducers again, so the chosen minions die only once it has paid.
+    local id = dmhub.GenerateGuid()
+    DrawSteelActionBar._costReducers.pending = { id = id, states = states }
+    local symbols = {
+        costreducerid = id,
+        costdiscount = ActivatedAbility.CostReducerDiscount(states),
+        costforced = states.forced == true,
+        charges = states.charges,
+    }
+
+    CharacterPanel.DisplayAbility(casterToken, ability, {})
+    m_activeImprovements = DrawSteelActionBar.CollectAbilityImprovements(casterToken, ability)
+    CharacterPanel.HighlightAbilitySection{
+        ability = ability,
+        caster = casterToken,
+        section = "target",
+        improvements = m_activeImprovements,
+        reducers = states,
+    }
+    --The targeting step can leave nothing selected, and a cast with no caster stops
+    --silently. Push the caster, as an invoke does; ending the cast pops it.
+    PushCasterToken(casterToken)
+    if g_actionBar ~= nil then
+        g_actionBar:FireEvent("refresh")
+    end
+    g_abilityController:FireEventTree("beginCasting", ability, { fromui = true, symbols = symbols })
+    --Put back the mode the player had picked (e.g. Call Forth's All Other Minions).
+    if (states.mode or 1) ~= 1 then
+        g_abilityController:FireEvent("selectCastMode", states.mode)
+    end
+end
+
+--- Under strict rules, a player who started an ability they could only afford with a
+--- reducer can't cast it until their choices bring the cost within reach.
+--- @param casterToken nil|CharacterToken
+--- @param cost nil|table the cast's cost proposal.
+--- @param symbols nil|table the cast's symbols.
+--- @return boolean
+function DrawSteelActionBar._costReducers.BlocksCast(casterToken, cost, symbols)
+    if symbols == nil or not symbols.costforced or cost == nil or not StrictActionEconomyEnforced() then
+        return false
+    end
+    for _, entry in ipairs(cost.details or {}) do
+        if entry.cost == CharacterResource.heroicResourceId and not entry.canAfford then
+            if casterToken ~= nil and casterToken.valid and casterToken.properties ~= nil then
+                casterToken.properties:FloatLabel("Can't afford it yet", "#ff8822ff")
+            end
+            return true
+        end
+    end
+    return false
+end
+
+--- A finish handler for the action bar's Cast. When the cast is one reopened by
+--- Resume, it resolves the reducers (e.g. kills the sacrificed minions) once the cast
+--- has resolved; a cast that is cancelled before it pays resolves nothing. Any other
+--- cast gets a handler that does nothing.
+--- @param ability nil|ActivatedAbility the ability being cast.
+--- @param symbols nil|table the cast's symbols.
+--- @return fun(ability: ActivatedAbility, casterToken: CharacterToken, options: table)
+function DrawSteelActionBar._costReducers.FinishHandler(ability, symbols)
+    local pending = DrawSteelActionBar._costReducers.pending
+    if ability == nil or pending == nil or symbols == nil or symbols.costreducerid ~= pending.id then
+        return function() end
+    end
+    DrawSteelActionBar._costReducers.pending = nil
+    return function(_, _, options)
+        --Only a cast that went ahead and paid counts. Escaping early (e.g. cancelling
+        --Call Forth's placement before any minion appears) never pays.
+        if options == nil or options.abort or not (options.pay or options.alreadyPaid) then
+            return
+        end
+        --Start after this cast's own cleanup has finished.
+        dmhub.Schedule(0.1, function()
+            if mod.unloaded then
+                return
+            end
+            for _, state in ipairs(pending.states) do
+                local ok, err = pcall(state.reducer.Resolve, state)
+                if not ok then
+                    print("CostReducer:: resolve failed:", state.reducer.id, err)
+                end
+            end
+        end)
+    end
+end
+
 
 
 
@@ -10831,7 +11232,9 @@ local function CreateTargetInfo(spell)
                         effect:SetClass('three', ntargets >= 3)
                     end
                 else
-                    RemoveLineOfSightRaysTargetingToken(targetToken.id)
+                    --A proximity target's arrows to later picks start at it, so they go too.
+                    --RedrawProximityArrows below gives the remaining targets new arrows.
+                    RemoveLineOfSightRaysForToken(targetToken.id, spell.proximityTargeting)
                     local newTargetsChosen = {}
                     for _, tokenid in ipairs(g_targetsChosen) do
                         if tokenid ~= targetToken.id then
@@ -10842,6 +11245,14 @@ local function CreateTargetInfo(spell)
 
                     if g_firstTarget == targetToken.id then
                         g_firstTarget = g_targetsChosen[1]
+                    end
+                    if spell.proximityTargeting then
+                        DrawSteelActionBar.RedrawProximityArrows()
+                        --The hover arrow on this token was drawn from its old origin. Draw it
+                        --again, or clicking the token once more would keep the wrong arrow.
+                        if m_markLineOfSightToken == targetToken and g_abilityController ~= nil then
+                            g_abilityController:FireEvent("highlightTargetToken", targetToken)
+                        end
                     end
                     for i, effect in ipairs(info.targetEffect or {}) do
                         effect:SetClass('target-selected', false)
@@ -12381,6 +12792,9 @@ CreateAbilityController = function()
         if g_token == nil or g_currentAbility == nil then
             return
         end
+        if DrawSteelActionBar._costReducers.BlocksCast(g_token, g_currentCostProposal, g_currentSymbols) then
+            return
+        end
         g_token.lookAtMouse = false
 
         for i,t in ipairs(targets) do
@@ -12457,6 +12871,7 @@ CreateAbilityController = function()
                     CharacterPanel.HideAbility(clearAbility)
                 end,
                 castControlsResolveHandler,
+                DrawSteelActionBar._costReducers.FinishHandler(g_currentAbility, g_currentSymbols),
             }
         })
 
@@ -12879,7 +13294,7 @@ CreateAbilityController = function()
                 local noteTexts = {}
                 local buttons = {}
                 for i, mode in ipairs(g_currentAbility.modeList) do
-                    local available, failedOn = g_currentAbility:ModeAvailableForTarget(g_token, targetToken, i)
+                    local available, failedOn = g_currentAbility:ModeAvailableForTarget(g_token, targetToken, i, g_currentSymbols)
                     if available then
                         buttons[#buttons + 1] = ModeButton(i, mode, false, function(modeIndex)
                             SelectCastMode(modeIndex, true)
@@ -12932,7 +13347,7 @@ CreateAbilityController = function()
             local children = {}
 
             for i, mode in ipairs(g_currentAbility.modeList) do
-                if g_currentAbility:ModeAvailableForTarget(g_token, nil, i) then
+                if g_currentAbility:ModeAvailableForTarget(g_token, nil, i, g_currentSymbols) then
                     children[#children + 1] = ModeButton(i, mode, i == g_currentSymbols.mode, SelectCastMode)
                 elseif i == g_currentSymbols.mode then
                     changeMode = true
@@ -13193,7 +13608,15 @@ CreateAbilityController = function()
             local negativeAllowance = resource:AllowResourceBelowZero(g_token.properties)
             local resourcesSpendable = resourcesAvailable + negativeAllowance
 
-            if resourcesSpendable <= 0 then
+            --Cost reducers (e.g. sacrificed minions) take this much off the whole cost, never
+            --below 1. ChipCost gives what a chip's charges add after that discount.
+            local discount = tonumber(g_currentSymbols.costdiscount) or 0
+            local function ChipCost(channeled)
+                local total = baseCost + channeled
+                return total - math.min(discount, math.max(0, total - 1)) - baseCost
+            end
+
+            if resourcesSpendable + discount <= 0 then
                 element:SetClass("collapsed", true)
                 return
             end
@@ -13205,7 +13628,7 @@ CreateAbilityController = function()
 
             local added = false
             local children = element.data.children
-            while #children * channelIncrement <= resourcesSpendable and #children * channelIncrement <= maxChannel do
+            while ChipCost(#children * channelIncrement) <= resourcesSpendable and #children * channelIncrement <= maxChannel do
                 local ncharges = #children
                 local nresources = ncharges * channelIncrement
                 local panel = gui.Label {
@@ -13234,15 +13657,16 @@ CreateAbilityController = function()
             end
 
             for i = 1, #children do
-                children[i].text = tostring(baseCost + (i - 1) * channelIncrement)
+                local chipCost = ChipCost((i - 1) * channelIncrement)
+                children[i].text = tostring(baseCost + chipCost)
                 children[i].data.nresources = (i - 1) * channelIncrement
                 --Collapse if either the player can't afford it OR the ability's
                 --maxChannel limit excludes it. The maxChannel check is needed
                 --because the add-children loop above only runs once (the while
                 --grows children, never shrinks); when mode changes drop the
                 --max, those previously-added chips need to hide here.
-                children[i]:SetClass("collapsed", (i - 1) * channelIncrement > resourcesSpendable or (i - 1) * channelIncrement > maxChannel)
-                children[i]:SetClass("negative", (i - 1) * channelIncrement > resourcesAvailable)
+                children[i]:SetClass("collapsed", chipCost > resourcesSpendable or (i - 1) * channelIncrement > maxChannel)
+                children[i]:SetClass("negative", chipCost > resourcesAvailable)
                 children[i]:SetClass("selected", (i - 1) == g_currentSymbols.charges)
 
                 --Hidden chips can't be picked, so skip the minion-limit check for them.
@@ -13271,7 +13695,7 @@ CreateAbilityController = function()
             if g_currentAbility == nil then return end
 
             --recalculate with the new cost proposal.
-            g_currentCostProposal = g_currentAbility:GetCost(g_token, { charges = charges, mode = g_currentSymbols.mode })
+            g_currentCostProposal = g_currentAbility:GetCost(g_token, { charges = charges, mode = g_currentSymbols.mode, costdiscount = g_currentSymbols.costdiscount })
             AppendImprovementCosts(g_currentCostProposal)
             g_currentSymbols.charges = charges
 
@@ -13413,6 +13837,11 @@ CreateAbilityController = function()
 
         applyImprovements = function(element)
             ApplyImprovements()
+        end,
+
+        --Switches the cast in progress to another mode, as pressing its mode button does.
+        selectCastMode = function(element, modeIndex)
+            SelectCastMode(modeIndex, false)
         end,
 
         beginCasting = function(element, ability, args)
@@ -13893,6 +14322,27 @@ CreateAbilityController = function()
             end
             ClearRadiusMarkers()
 
+            --A candidate removed from the map (deleted, or despawned like a dead
+            --minion) is nothing the ability can act on, so a prompt must not wait for it.
+            local function OnMap(tok)
+                return tok ~= nil and tok.valid and not tok.despawned
+            end
+
+            --Drop candidates that left the map before the prompt opened. With none
+            --left, answer as Escape would: the ability goes on with nothing chosen.
+            local candidates = options.targets or {}
+            if #candidates > 0 then
+                local onMap = table.filter(candidates, OnMap)
+                if #onMap == 0 then
+                    print("TARGETPROMPT:: every candidate has left the map, skipped:", tostring(options.prompt))
+                    if options.cancel ~= nil then
+                        options.cancel()
+                    end
+                    return
+                end
+                options.targets = onMap
+            end
+
             --reasons[charid] = reason string for targets that pass the
             --all-inclusive filter but fail a "reasoned" filter. These targets
             --stay visible (with a tooltip) but cannot be chosen by players.
@@ -13911,7 +14361,12 @@ CreateAbilityController = function()
             -- else would skip the "Prompt When Resolving" option on PowerRollBehavior.
             -- A retarget is chosen by the trigger's owner, not the striking monster.
             local chooserToken = options.chooserToken or options.sourceToken
-            if chooserToken ~= nil and creature.IsTokenAIControlled(chooserToken.charid) then
+            --Also while an AI cast runs on this client and no person plays the
+            --chooser: an ability the AI's caster invokes on a struck monster
+            --(Your Allies Cannot Save You!) asks with that monster as the source.
+            local aiCastChooses = chooserToken ~= nil and creature.GetAIActivityInProgress() ~= nil
+                and not chooserToken.playerControlled
+            if chooserToken ~= nil and (creature.IsTokenAIControlled(chooserToken.charid) or aiCastChooses) then
                 --auto-pick the first target that isn't filtered out with a reason.
                 local pick = options.targets[1]
                 for _,t in ipairs(options.targets or {}) do
@@ -13969,6 +14424,11 @@ CreateAbilityController = function()
                 --the prompt twice -- for a prompt loop, eating two targets.
                 if m_picked then
                     return true
+                end
+                --A creature that left the map while the prompt waited still has a
+                --portrait in the strip; refuse it, as there is nothing left to act on.
+                if targetToken ~= nil and not OnMap(targetToken) then
+                    return false
                 end
                 --a reasoned filter keeps a target visible (with a tooltip
                 --reason) but blocks players from choosing it under strict
@@ -14100,8 +14560,9 @@ CreateAbilityController = function()
                         print("TARGETPROMPT:: lost focus, staying open:", promptText)
                     end
                 end,
-                --Fired when a new cast or prompt takes the bar. Tears down now, not
-                --at end of frame, where it would wipe the newcomer's prompt UI.
+                --Fired when a new cast or prompt takes the bar, or when every candidate
+                --has left the map. Tears down now, not at end of frame, so a new prompt
+                --that replaced this one keeps its UI.
                 abandon = function(element, reason)
                     print("TARGETPROMPT:: abandoned (" .. tostring(reason) .. "):", promptText)
                     TeardownPrompt()
@@ -14109,6 +14570,14 @@ CreateAbilityController = function()
                 end,
                 destroy = function()
                     TeardownPrompt()
+                end,
+                --Candidates can also leave the map while the prompt waits (a summon
+                --removed at 0 Stamina). Once none is left, close it as Escape would.
+                thinkTime = 0.2,
+                think = function(element)
+                    if not m_tornDown and #targets > 0 and #table.filter(targets, OnMap) == 0 then
+                        element:FireEvent("abandon", "every candidate has left the map")
+                    end
                 end,
             }
 
@@ -14254,27 +14723,21 @@ CreateAbilityController = function()
                             m_markLineOfSight = dmhub.MarkLineOfSight(ray.a, ray.b, ray.a.properties:GetPierceWalls(), GetArrowColor(g_currentAbility, ray.a, ray.b), EffectiveArrowRange(ray.a, ray.b, range, g_currentAbility))
                             AddModifierLabelsToMarker(m_markLineOfSight, ray.a, ray.b, g_currentAbility, range)
                             m_markLineOfSightToken = targetToken
-                            m_markLineOfSightSourceToken = g_token
+                            --The arrow can start at a squad minion or at another creature the ability
+                            --is used from. The attack diagram, and the arrow kept after a click, must
+                            --start there too, or the diagram is drawn from the wrong creature.
+                            m_markLineOfSightSourceToken = ray.a
                         end
                         break
                     end
                 end
             end
             if rays == nil or not rayCoversTarget then
-                --either no squad rays at all, or the hovered target wasn't
-                --reachable by any squad member -- draw from the caster, or from
-                --a casting-origin relay if one is closer to the target. Proximity
-                --targeting draws from the first target instead (or the last one,
-                --for a chain).
-                local originToken = ResolveArrowOrigin(g_currentAbility, g_token, targetToken)
-                local proximityOrigin, proximityRange = DrawSteelActionBar.ProximityTargetingOrigin(g_currentAbility, g_token, targetToken)
-                if proximityOrigin ~= nil then
-                    originToken = proximityOrigin
-                    range = proximityRange
-                end
-                m_markLineOfSight = dmhub.MarkLineOfSight(originToken, targetToken, originToken.properties:GetPierceWalls(), GetArrowColor(g_currentAbility, g_token, targetToken), EffectiveArrowRange(originToken, targetToken, range, g_currentAbility))
-                if m_markLineOfSight ~= nil then
-                    AddModifierLabelsToMarker(m_markLineOfSight, g_token, targetToken, g_currentAbility, range, originToken, proximityOrigin ~= nil)
+                --No squad rays, or no squad member reaches the hovered target: draw from
+                --wherever this target is measured from.
+                local ray, originToken = DrawSteelActionBar.MarkTargetArrow(targetToken, range)
+                m_markLineOfSight = ray
+                if ray ~= nil then
                     m_markLineOfSightToken = targetToken
                     m_markLineOfSightSourceToken = originToken
                 end
@@ -14453,32 +14916,19 @@ CreateAbilityController = function()
 
                     --A creature that can fly dials its end altitude on the wheel (DrawSteelActionBar._flight).
                     local flight = DrawSteelActionBar._flight
-                    if flight.ability ~= g_currentAbility then
-                        flight.ability = g_currentAbility
-                        flight.offset = 0
-                    end
-                    flight.active = flight.Applies(movementType)
                     local markOptions = { shifting = shifting, waypoints = waypoints }
-                    if flight.active and flight.offset ~= 0 then
-                        markOptions.flightAltitude = g_token.loc.altitude + flight.offset
-                    end
+                    markOptions.flightAltitude = flight.BeginPreview(flight.Applies(movementType))
 
                     --this branch is a space target, which hovers with a real loc (only 'all' has none).
                     ---@cast loc -nil
                     local movementInfo = g_token:MarkMovementArrow(loc, markOptions)
 
-                    --The engine clamps the climb to the ground and ceiling at the destination.
-                    --After a wheel turn, take the clamped height as the dial so turns past the
-                    --ground or ceiling are not banked. The cast reads the height from the symbols.
-                    g_currentSymbols.flightAltitude = nil
-                    if markOptions.flightAltitude ~= nil and movementInfo ~= nil then
-                        local endAltitude = movementInfo.path.destination.altitude
-                        if flight.adjusted then
-                            flight.offset = endAltitude - g_token.loc.altitude
-                        end
-                        g_currentSymbols.flightAltitude = endAltitude
+                    if movementInfo ~= nil then
+                        flight.EndPreview(markOptions.flightAltitude, movementInfo.path.destination.altitude)
+                    else
+                        --no route: the cast will not move either.
+                        flight.EndPreview(nil, nil)
                     end
-                    flight.adjusted = false
 
                     if movementInfo ~= nil then
                         local targets = g_currentAbility:FindTargetsInMovementVicinity(g_token, movementInfo.path) or
@@ -14716,8 +15166,15 @@ CreateAbilityController = function()
                     --outside the tiles the forced-move radius highlights (g_forcedMoveLegalLocs,
                     --captured from the identical engine computation that draws the radius).
                     local movementInfo = nil
+                    local flightRequested = nil
+                    DrawSteelActionBar._flight.active = false
                     if not MoveTargetLocRejected(targetingType, loc) then
                         local markOptions, hasCharge = DrawSteelActionBar.StraightMoveArrowOptions(targetingType)
+                        --A creature that can fly dials the altitude a Charge or rush ends at on the
+                        --wheel (DrawSteelActionBar._flight); the line rises or falls to it evenly.
+                        local flight = DrawSteelActionBar._flight
+                        markOptions.flightAltitude = flight.BeginPreview(flight.AppliesToStraightMove(markOptions, hasCharge))
+                        flightRequested = markOptions.flightAltitude
                         --A vertical move's dialed altitude is absolute; the engine wants it above the ground.
                         movementInfo = g_token:MarkMovementArrow(
                             cond(ActivatedAbility.IsVerticalForcedMovement(g_currentSymbols.forcedmovement or g_currentAbility:try_get("forcedMovement")),
@@ -14780,6 +15237,20 @@ CreateAbilityController = function()
                                 end
                             end
                         end
+                    end
+
+                    --A line that reaches the chosen square ends at the clamped altitude, which
+                    --becomes the dial. One stopped short by a wall or creature ends wherever it
+                    --was stopped, so the dial stays as it is (the cast stops at the same place).
+                    do
+                        local endAltitude = nil
+                        if movementInfo ~= nil then
+                            local dest = movementInfo.path.destination
+                            if dest.x == loc.x and dest.y == loc.y then
+                                endAltitude = dest.altitude
+                            end
+                        end
+                        DrawSteelActionBar._flight.EndPreview(flightRequested, endAltitude)
                     end
 
                     if movementInfo ~= nil then
@@ -16208,6 +16679,8 @@ local function CalculateSpellTargetFocusing(symbols)
                 --light up every object on the map.
                 local objectReason = nil
                 if spell.targetType == "target" and range ~= nil
+                    --Choosing minions to sacrifice never targets objects, so don't mark any.
+                    and not DrawSteelActionBar._costReducers.IsChooser(g_currentAbility)
                     and targetToken:Distance(g_token) <= range + dmhub.unitsPerSquare then
                     objectReason = g_currentAbility:ObjectTargetingReason(g_token, targetToken, symbols)
                 end
@@ -16334,15 +16807,17 @@ local function CalculateSpellTargetFocusing(symbols)
                 local casterLocOverride = g_currentAbility:try_get("casterLocOverride")
                 local rangeSource = g_currentAbility:GetRangeSource(g_token)
                 local directRangeSource = casterLocOverride or rangeSource
-                --Proximity targeting: once a target is chosen, the rest are measured
-                --from it (or from the last one chosen, for a chain), at the proximity range.
+                --Proximity targeting: a target not yet picked is measured from an earlier target at the
+                --proximity range. A picked one is measured by its place in the pick order (the first from the caster).
                 local targetRange = range
-                local targetProximityOrigin = nil
-                if proximityOrigin ~= nil and not list_contains(g_targetsChosen, targetToken.charid) then
-                    targetProximityOrigin = proximityOrigin
-                    rangeSource = proximityOrigin
-                    directRangeSource = proximityOrigin
-                    targetRange = proximityRange
+                local targetProximityOrigin, targetProximityRange = proximityOrigin, proximityRange
+                if list_contains(g_targetsChosen, targetToken.charid) then
+                    targetProximityOrigin, targetProximityRange = DrawSteelActionBar.ProximityTargetingOrigin(g_currentAbility, g_token, targetToken)
+                end
+                if targetProximityOrigin ~= nil then
+                    rangeSource = targetProximityOrigin
+                    directRangeSource = targetProximityOrigin
+                    targetRange = targetProximityRange
                 end
                 local checkStrictRange = (not g_token.properties.minion) or rangeSource ~= g_token
 
@@ -16583,6 +17058,21 @@ CalculateSpellTargeting = function(forceCast, initialSetup)
 
             targets = g_currentAbility:PrepareTargets(g_token, g_currentSymbols, targets)
 
+            --A cost reducer's targeting step only records its targets.
+            if DrawSteelActionBar._costReducers.InterceptCast(g_currentAbility, targets) then
+                g_currentAbility = nil
+                if g_abilityController ~= nil then
+                    g_abilityController:FireEvent("finishCasting")
+                end
+                return
+            end
+
+            --Under strict rules, an ability started only through a cost reducer needs
+            --enough chosen (e.g. minions) to afford it before it can be cast.
+            if DrawSteelActionBar._costReducers.BlocksCast(g_token, g_currentCostProposal, g_currentSymbols) then
+                return
+            end
+
             AdoptLineOfSightMark()
 
             --any triggers created while casting are attached to the spell.
@@ -16647,6 +17137,7 @@ CalculateSpellTargeting = function(forceCast, initialSetup)
                         end
                     end,
                     castControlsResolveHandler,
+                    DrawSteelActionBar._costReducers.FinishHandler(g_currentAbility, g_currentSymbols),
                 },
             })
             m_targetLineOfSightRays = {}

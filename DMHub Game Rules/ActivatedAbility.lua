@@ -2186,15 +2186,16 @@ end
 --- @param casterToken nil|CharacterToken nil skips the caster check
 --- @param targetToken nil|CharacterToken nil skips the target check
 --- @param modeIndex integer
+--- @param symbols nil|table the cast's symbols, so a condition can read them (e.g. Cost Discount).
 --- @return boolean available
 --- @return nil|"caster"|"target" failedOn which check failed, when not available
-function ActivatedAbility:ModeAvailableForTarget(casterToken, targetToken, modeIndex)
+function ActivatedAbility:ModeAvailableForTarget(casterToken, targetToken, modeIndex, symbols)
     local mode = self:try_get("modeList", {})[modeIndex]
     if mode == nil or casterToken == nil then
         return mode ~= nil, nil
     end
     if (mode.condition or "") ~= "" then
-        local result = ExecuteGoblinScript(mode.condition, casterToken.properties:LookupSymbol(), 1, "Mode condition")
+        local result = ExecuteGoblinScript(mode.condition, casterToken.properties:LookupSymbol(symbols or {}), 1, "Mode condition")
         if not (type(result) == "number" and result > 0) then
             return false, "caster"
         end
@@ -2429,11 +2430,23 @@ function ActivatedAbility:FireUseAbility(casterToken, options)
 				end
 			end
 
+			--A cast run through ExecuteInvoke (every Monster AI cast, so AI heroes too)
+			--has ability.invoker set to the caster. Stored as is, the caster's
+			--persistentAbilities would hold the caster itself and every save of the
+			--caster fails with "max depth exceeded". The recast sets invoker again.
+			local storedAbility = self
+			local invoker = self:try_get("invoker")
+			if invoker ~= nil then
+				self.invoker = nil
+				storedAbility = DeepCopy(self)
+				self.invoker = invoker
+			end
+
 			local newEntry = Persistence.new{
 				guid = dmhub.GenerateGuid(),
 				combatid = q.guid,
 				abilityName = self.name,
-				ability = self,
+				ability = storedAbility,
 				targets = targets,
 				cost = persistence.cost or 1,
 				round = q.round,
@@ -2470,7 +2483,8 @@ function ActivatedAbility:FireUseAbility(casterToken, options)
 			}
 		end
 
-        casterToken.properties:DispatchEvent("useability", {usedability = self, cast = options.symbols and options.symbols.cast, partofanotherability = self:IsPartOfAnotherAbility(casterToken, options)})
+        local partOfAnother, outerAbility = self:GetAbilityEventNesting(casterToken, options)
+        casterToken.properties:DispatchEvent("useability", {usedability = self, cast = options.symbols and options.symbols.cast, partofanotherability = partOfAnother, outerability = outerAbility})
 
         for _,target in ipairs(options.targets or {}) do
             if target.token ~= nil then
@@ -2605,7 +2619,7 @@ function ActivatedAbility:GetOperatorToken()
 end
 
 --returns a { canAfford = bool, moveCost (optional) = number, cannotMove (optional) = true, details = list, consumables (optional) = { itemid -> quantity }, outOfAmmo (optional) = true }, each item in the list representing a cost that needs to be paid.
---an item in the details list is the form { cost = string resourceid, quantity = (optional) number, canAfford = bool, paymentOptions = {{resourceid = string, quantity = number}}, expendedOptions = {{resourceid = string, quantity = number}}, refreshType (optional) = string resource refresh frequency, description = optional string describing resource available/max, maxCharges (optional) = int, availableCharges (optional) = int, payerTokenId (optional) = charid of a token other than the caster that pays this entry }
+--an item in the details list is the form { cost = string resourceid, quantity = (optional) number, canAfford = bool, paymentOptions = {{resourceid = string, quantity = number}}, expendedOptions = {{resourceid = string, quantity = number}}, refreshType (optional) = string resource refresh frequency, description = optional string describing resource available/max, maxCharges (optional) = int, availableCharges (optional) = int, payerTokenId (optional) = charid of a token other than the caster that pays this entry, abilityResourceCost (optional) = true on the ability's own resource and channeled lines, which a modifier that replaces the cost swaps for re-priced ones }
 --the cost gives the listed resource id cost, but paymentOptions is a list of resources the token has which it could use, in preferred order.
 --expendedOptions is a list of resources the token has expended which could normally be used to pay.
 --- @return table
@@ -2723,6 +2737,8 @@ function ActivatedAbility:GetCost(casterToken, options)
 				canAfford = canAfford,
 				paymentOptions = cond(canAfford, {{resourceid = self.channeledResource, quantity = resourceCost}}, {}),
 				expendedOptions = cond(not canAfford, {{resourceid = self.channeledResource, quantity = resourceCost}}, {}),
+				--the ability's own cost (see abilityResourceCost above GetCost).
+				abilityResourceCost = true,
 			}
 		end
 	end
@@ -2814,6 +2830,10 @@ function ActivatedAbility:GetCost(casterToken, options)
 		end
 
 		if resourceDetails ~= nil then
+			--the ability's own cost (see abilityResourceCost above GetCost). Lines added after
+			--GetCost, such as an improvement's cost, can pay the same resource, so the resource id
+			--alone cannot pick this one out.
+			resourceDetails.abilityResourceCost = true
 			result.canAfford = result.canAfford and resourceDetails.canAfford
 			result.details[#result.details+1] = resourceDetails
 		end
@@ -3236,7 +3256,8 @@ function ActivatedAbility:FinishCast(casterToken, options)
 	--use an ability" triggers such as Bleeding. A cast that paid and then stopped still counts.
 	local cancelledUnpaid = options ~= nil and options.abort and not options.pay
 	if self:CountsAsRegularAbilityCast() and not cancelledUnpaid and casterToken ~= nil and casterToken.valid and casterToken.properties ~= nil then
-        casterToken.properties:DispatchEvent("finishability", {usedability = self, cast = options.symbols and options.symbols.cast, partofanotherability = self:IsPartOfAnotherAbility(casterToken, options)})
+        local partOfAnother, outerAbility = self:GetAbilityEventNesting(casterToken, options)
+        casterToken.properties:DispatchEvent("finishability", {usedability = self, cast = options.symbols and options.symbols.cast, partofanotherability = partOfAnother, outerability = outerAbility})
     end
 end
 
@@ -3920,11 +3941,16 @@ local function PlayerIsResolvingCast()
     if gamehud == nil then
         return false
     end
-    if gamehud.rollDialog ~= nil and gamehud.rollDialog.valid and gamehud.rollDialog.data.IsShown() then
+    --rawget: the lobby hud never sets rollDialog or actionBarPanel, and a plain read
+    --of an unset field on a game-typed instance raises (8V3PQM46: a cast's atexit
+    --flush ran after Leave Game and errored here).
+    local rollDialog = rawget(gamehud, "rollDialog")
+    if rollDialog ~= nil and rollDialog.valid and rollDialog.data.IsShown() then
         return true
     end
-    if gamehud.actionBarPanel ~= nil and gamehud.actionBarPanel.valid then
-        local data = gamehud.actionBarPanel.data
+    local actionBarPanel = rawget(gamehud, "actionBarPanel")
+    if actionBarPanel ~= nil and actionBarPanel.valid then
+        local data = actionBarPanel.data
         if data.IsCastingSpell() then
             return true
         end
@@ -4501,31 +4527,36 @@ function ActivatedAbility:CountsAsRegularAbilityCast()
     return self.countsAsCast and self.categorization ~= "Hidden"
 end
 
---- True when this ability is being used as part of another ability of the same
---- creature: the free strike a Riposte or a Charge makes. The use/finish events
---- expose it as "Part Of Another Ability", so a rule that happens once per action
---- (Bleeding) can count the outer ability alone, while per-strike rules still fire.
---- An ability invoked for a different creature (an ally's signature ability from
---- the Tactician's Strike Now) is that creature's own use, so it returns false.
+--- The ability this one is being used as part of, or nil when it stands alone: the
+--- Charge or Riposte behind the free strike it makes, or the Opportunity Attack
+--- trigger behind its free strike. Only the same creature's abilities count: an
+--- ability invoked for a different creature (an ally's signature ability from the
+--- Tactician's Strike Now) is that creature's own use, so it returns nil.
+--- The use/finish events pass it as "Outer Ability", so a once-per-action rule
+--- (Bleeding) can skip an inner ability only when the outer one already counted.
 --- @param casterToken CharacterToken|nil
 --- @param options nil|table The cast options (options.symbols.cast is the cast this ability joined).
---- @return boolean
-function ActivatedAbility:IsPartOfAnotherAbility(casterToken, options)
+--- @return ActivatedAbility|nil
+function ActivatedAbility:GetOuterAbility(casterToken, options)
     if casterToken == nil then
-        return false
+        return nil
     end
 
     --Each cast runs on its own coroutine, so an outer ability by this same creature
-    --that is still resolving shows up here as another live cast.
-    local hasOuterCastBySameCreature = function()
+    --that is still resolving shows up here as another live cast. If several are,
+    --the one that started last is the closest enclosing ability.
+    local outerCastBySameCreature = function()
+        local closest = nil
         for co,info in pairs(ActivatedAbility.coroutineStorage) do
             if co ~= coroutine.running() and coroutine.status(co) ~= "dead"
                 and not rawequal(info.ability, self)
                 and info.casterToken ~= nil and info.casterToken.valid and info.casterToken.charid == casterToken.charid then
-                return true
+                if closest == nil or (info.startTime or 0) > (closest.startTime or 0) then
+                    closest = info
+                end
             end
         end
-        return false
+        return closest
     end
 
     --Invoked straight from an invoke behavior: the clone names who invoked it.
@@ -4536,7 +4567,8 @@ function ActivatedAbility:IsPartOfAnotherAbility(casterToken, options)
         invoker = invoker("self")
     end
     if invoker ~= nil and dmhub.LookupTokenId(invoker) == casterToken.charid then
-        return hasOuterCastBySameCreature()
+        local outer = outerCastBySameCreature()
+        return outer ~= nil and outer.ability or nil
     end
 
     --A prompt (Charge's "Choose Charging Attack", Riposte's free strike) casts a
@@ -4545,9 +4577,42 @@ function ActivatedAbility:IsPartOfAnotherAbility(casterToken, options)
     --still running while it resolves.
     local cast = options ~= nil and options.symbols ~= nil and options.symbols.cast or nil
     if cast == nil or cast:try_get("ability") == nil or rawequal(cast.ability, self) then
-        return false
+        return nil
     end
-    return hasOuterCastBySameCreature()
+    --The joined cast can belong to another creature: a trigger set off by an enemy's
+    --strike carries that strike's cast. So report this creature's own enclosing cast.
+    local outer = outerCastBySameCreature()
+    return outer ~= nil and outer.ability or nil
+end
+
+--- True when this ability is being used as part of another ability of the same
+--- creature, such as the free strike inside a Charge (see GetOuterAbility).
+--- @param casterToken CharacterToken|nil
+--- @param options nil|table The cast options (options.symbols.cast is the cast this ability joined).
+--- @return boolean
+function ActivatedAbility:IsPartOfAnotherAbility(casterToken, options)
+    return self:GetOuterAbility(casterToken, options) ~= nil
+end
+
+--- What the use/finish events pass as "Outer Ability" when there is no outer ability:
+--- a blank ability with no keywords or characteristics that is neither a main nor a
+--- triggered action. Formulas read its fields without checking for a missing ability
+--- (GoblinScript evaluates both sides of "or", and reading a field of nil fails). It is
+--- a real ability object, so it still arrives when the event is sent to another player.
+--- @return ActivatedAbility
+function ActivatedAbility.NoOuterAbility()
+    return ActivatedAbility.new{ name = "", behaviors = {} }
+end
+
+--- The "Part Of Another Ability" and "Outer Ability" values for the events sent when this
+--- ability is used: use, finish, and use a signature attack or area.
+--- @param casterToken CharacterToken
+--- @param options nil|table The cast options.
+--- @return boolean partOfAnother
+--- @return ActivatedAbility outerAbility NoOuterAbility() when it is not part of another ability.
+function ActivatedAbility:GetAbilityEventNesting(casterToken, options)
+    local outerAbility = self:GetOuterAbility(casterToken, options)
+    return outerAbility ~= nil, outerAbility or ActivatedAbility.NoOuterAbility()
 end
 
 --- @return boolean

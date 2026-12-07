@@ -2563,7 +2563,8 @@ answer or decline ("No thanks", or Escape); both are recorded.
 - **Questions** (`SURVEY_QUESTIONS` in `Codex Titlescreen/EncounterOfTheWeek.lua`,
   set id `eotw-beta-1`; bump it when they change): length (too short /
   about right / too long), difficulty satisfaction (too easy / felt right /
-  too hard), bugs (none / minor annoyances / got in the way / ruined the
+  too hard), objectives and rules clear (yes / no, "no" opens a comment
+  box; added 2026-12-03, set `eotw-beta-3`), bugs (none / minor annoyances / got in the way / ruined the
   session, with a comment box), interface clarity (with a comment box),
   keep playing (yes / maybe / no), and a free-text box. An abandoned game
   first asks what made them leave. Every question is optional.
@@ -4006,6 +4007,31 @@ fraction f of the EV by one adds what a party f Levels higher brings.
 - Nothing tells the players the monsters were levelled (the console only),
   and the town does not show an encounter's Level.
 
+# Minimum Victories (BUILT 2026-12-03; luac + parser tests + typing clean; NOT run live; UNCOMMITTED)
+
+User direction (2026-12-03): a series part balanced for the Victories the
+earlier parts give (Aixco Hollow 3 expects 2) must not punish a party that
+went home and rested between parts, since resting turns Victories into XP and
+leaves the hero with 0. But the floor must not become Victories the hero can
+take home and turn into XP.
+
+- **`Minimum Victories: N`** under `# Encounter` (also `Min Victories:`,
+  0-15; `EncounterScript.ParseMinimumVictoriesInstruction` /
+  `FindMinimumVictories`). Each series part reads its own line.
+- **A read-side floor, never stored.** `creature:GetVictoriesWithBonus` (the
+  rules' `Victories` GoblinScript symbol, which class heroic resource gains
+  such as "start of combat: Victories" use) now takes floors registered with
+  `creature.RegisterMinimumVictories` (MCDMCharSheet.lua, generic). EotW
+  registers one: heroes count `max(stored, N)` while an EotW game or an
+  authoring test plays a part with the line
+  (`EncounterOfTheWeekGame.MinimumVictories`, cached per frame).
+- **Why nothing leaks home:** the town adds only each outcome's
+  `victories` award (`EotwRoster` ApplyOutcome), never the hero's in-game
+  count, and the stored count stays real anyway. The victory screen's
+  before/after and the hero sheet show the real count.
+- Known gap: the in-game sheet shows the real count (e.g. 0) while the hero
+  gains heroic resource as if they had 2; nothing explains the difference.
+
 ---
 
 # Downtime: wounds, the Blue Fish Inn, respite and projects (DESIGNED + BUILT 2026-10-10; not yet run live)
@@ -4777,6 +4803,15 @@ User direction (2026-10-11):
   the party, closes the account's open series parts, but a respite opens a
   carouse only when a resting hero banks a Victory. A respite with no
   Victories leaves an unused carouse open.
+  Changed 2026-12-04 (David): after carousing, the player must go on an
+  encounter (victory or defeat) before a respite opens another carouse.
+  The Victory requirement is gone: a respite opens a carouse when any of the
+  account's heroes has had a result recorded (`record-outcome`) since its
+  last carouse (`carouseEarned`; a new account needs one encounter). So
+  heroes resting one at a time after one encounter share one carouse. An
+  untaken carouse moves to the next respite. Proving Pits games record no
+  outcome and do not count. `list-heroes`, `grant-downtime` and `carouse`
+  answer `carouseReady`, which the town uses to show the carouse early.
 - **Lead tiers** (David 2026-11-17): every lead is ranked tier 1, 2 or 3
   (`CITY_LEADS` in city-core.ts, mirrored by `EotwLeads.TIERS`). A carouse
   learns an unlearned lead of its own tier; with none left there, one of
@@ -8848,6 +8883,21 @@ item.
   parser), + Choice, Delete; + Scene, Delete this narrative. The parser's
   implicit "Proceed" option (its `line` is the scene heading!) is never
   shown as a choice.
+- **Narrative tests (2026-12-03).** The "who chooses" dropdown also offers
+  "A hero takes on a test" (a challenge: no marker, the question on an
+  `Options:` line) and "Everyone rolls" (`Everyone rolls:`). Changing mode is
+  one undo step (`WriteSectionMode`): to a vote, every test becomes no-roll
+  rules (its tier 2 and Allow knacks, as the Montage Builder's "Make it
+  no-roll"); to a test mode with no test anywhere, the first choice gets one
+  (its old rule kept as tier 2); leaving "Everyone rolls" removes `Party
+  result:`. In a test scene each choice uses the Montage Builder's own test
+  form (`ctx.RulesEditor`, `ctx.KnackEditor`, `noRounds`), or no-roll rules
+  with "Make it a test", plus the knack-version buttons. Tick boxes:
+  Spotlight (the heading's `(Spotlight)` tag) and, for Everyone rolls, "One
+  shared result" (`Party result: median`). A vote option whose test the parser
+  dropped keeps it as `option.ignoredRoll`, so the form can say it is ignored
+  and offer "Make it no-roll". Renaming a scene keeps its heading tags. Not in
+  the form: interrupted rolls (`-> Interrupted`) and narrative scene blocks.
 - **Montage card.** Intro, rounds and their entries, "Open in the Montage
   Builder".
 - **Encounter editor.** The opening line-up and every reinforcement group
