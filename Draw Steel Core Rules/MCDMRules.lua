@@ -4,6 +4,16 @@ local mod = dmhub.GetModLoading()
 --this resets the game rules, allowing us to start from scratch and define our system.
 GameSystem.ClearRules()
 
+--- Help lines the Block Editor shows under Draw Steel formula boxes, saying whose
+--- numbers a plain name reads. Kept here so every Draw Steel file can read them as it loads.
+--- @class DSBlockWords
+--- @field formulaWho string a formula box's "Who:" line
+--- @field forcedDistanceWho string the same, for a forced movement distance (it reads the target's Stability)
+DSBlockWords = {
+	formulaWho = "Worked out for you, the creature using the ability: Might is yours, Target.Stamina is the target's.",
+	forcedDistanceWho = "Worked out for you, the creature using the ability: Might is yours, Target.Stability is the target's.",
+}
+
 --what this game system calls things.
 GameSystem.HitpointsName = "Stamina"
 GameSystem.AttributeName = "Characteristic"
@@ -1454,6 +1464,33 @@ TriggeredAbility.RegisterTrigger{
             name = "Moving Creature",
             type = "creature",
             desc = "The creature moving or shifting away.",
+        },
+    },
+}
+
+--Fires when another creature enters a square within the trigger's Subject Range
+--of this creature (blank = 1: "enters an adjacent square"). Counts every kind of
+--movement: willing, shifted, forced and teleport, and a path that passes through
+--the range and leaves it again. A creature that starts within range does not
+--trigger it. Dispatched by creature:DispatchEnterWithinRange (Creature.lua).
+TriggeredAbility.RegisterTrigger{
+    id = "enterwithinrange",
+    text = "Creature Comes Within Range",
+    symbols = {
+        leftentrysquare = {
+            name = "Left Entry Square",
+            type = "boolean",
+            desc = "True if the creature moved on past the first square it entered within range.",
+        },
+        forced = {
+            name = "Forced",
+            type = "boolean",
+            desc = "True if the creature was force moved.",
+        },
+        teleport = {
+            name = "Teleport",
+            type = "boolean",
+            desc = "True if the creature teleported.",
         },
     },
 }

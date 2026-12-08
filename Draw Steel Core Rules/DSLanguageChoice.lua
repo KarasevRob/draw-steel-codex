@@ -36,6 +36,9 @@ dmhub.RegisterEventHandler("refreshTables", function(keys)
 	g_tagCache = {}
     g_optCache = {}
     g_languageVersion = g_languageVersion + 1
+    --Clear heroes' cached modifiers after the bump, so a hero rebuilt earlier in this
+    --refresh does not keep the old language list.
+    CreatureCache.Reset()
 end)
 
 --The cached option and feature names are display names, so flipping the Plain
@@ -120,8 +123,10 @@ function CharacterLanguageChoice:GetLanguageFeatures()
 
     self._tmp_languageFeatures = {}
 
+    --Deleted languages are skipped: a Hero who picked one before it was deleted no longer
+    --knows it.
     local languagesTable = dmhub.GetTable(Language.tableName)
-    for k,lang in pairs(languagesTable) do
+    for k,lang in unhidden_pairs(languagesTable) do
         local feature = DeepCopy(MCDMImporter.GetStandardFeature("Language"))
         if feature ~= nil then
             feature.id = k

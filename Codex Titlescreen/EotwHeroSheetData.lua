@@ -527,16 +527,11 @@ function Sections.words(d, tok, p)
     end
 
     d.languages = {}
-    local languagesTable = dmhub.GetTable("languages") or {}
-    for langid,_ in pairs(p:LanguagesKnown()) do
-        local lang = languagesTable[langid]
-        if lang ~= nil then
-            --must match the labels HeroSkillsLanguages.LanguageSources gives,
-            --which the hero sheet's Languages card is keyed by.
-            d.languages[#d.languages+1] = lang:DisplayName()
-        end
+    for _,lang in ipairs(p:VisibleLanguagesKnown()) do
+        --must match the labels HeroSkillsLanguages.LanguageSources gives,
+        --which the hero sheet's Languages card is keyed by.
+        d.languages[#d.languages+1] = lang:DisplayName()
     end
-    table.sort(d.languages)
 
     d.immunities = {}
     d.weaknesses = {}
@@ -1545,6 +1540,27 @@ function Sections.features(d, tok, p, ctx)
                 core = true
             end
         end
+        --The Troubadour's performances go on the card of the feature that picks
+        --one each round (Routines). Their own features are hidden, so this is
+        --the only place the sheet shows them.
+        local picksPerformance = false
+        pcall(function()
+            for _,modifier in ipairs(feature:try_get("modifiers", {})) do
+                local triggered = modifier:try_get("triggeredAbility")
+                for _,behavior in ipairs(triggered ~= nil and triggered.behaviors or {}) do
+                    picksPerformance = picksPerformance or behavior.typeName == "ActivatedAbilityRoutineControlBehavior"
+                end
+            end
+        end)
+        local performances = nil
+        if picksPerformance then
+            performances = {}
+            pcall(function()
+                for _,routine in ipairs(p:GetRoutines()) do
+                    performances[#performances+1] = { name = routine.name or "", trigger = routine }
+                end
+            end)
+        end
         local section = sections[cond(core, "core", sectionid)] or sections.class
         section.items[#section.items+1] = {
             guid = feature:try_get("guid"),
@@ -1553,6 +1569,7 @@ function Sections.features(d, tok, p, ctx)
             pillars = pillars,
             chosenFor = chosenFor,
             feature = feature,
+            performances = performances,
         }
         total = total + 1
     end

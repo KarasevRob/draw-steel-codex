@@ -1101,6 +1101,8 @@ end
 local function RefreshHiddenFromPlayers(c, token)
     local hiddenFromPlayers = g_settingHiddenInvisible:Get() == true and (not token.playerControlled)
         and (not token.isObject) and c:HasCondition(g_conditionHiddenId) ~= false
+        --hidden from some creatures only (Bloody Vapors): others still see it, so keep it shown.
+        and RuleUtils.LimitedHiddenEffect(token) == nil
 
     --Grabbed or next to a hero: every client shows it at once, and the host strips Hidden
     --for real (6JVBTDAJ: an invisible adjacent slink gave a hero's ranged strike a bane).
@@ -1955,6 +1957,28 @@ creature.RegisterSymbol {
         type = "boolean",
         desc = "True if this creature is winded (current Stamina at or below half their maximum).",
         seealso = {"Stamina", "Maximum Stamina", "Dying", "Dead"},
+    },
+}
+
+--Hidden from some creatures only (Bloody Vapors): the Hiding rule's edge reads this so a
+--hider gets no hidden edge against a creature it is not hidden from.
+creature.RegisterSymbol {
+    symbol = "limitedhiddenexcludes",
+    lookup = function(c)
+        return function(other)
+            local a = dmhub.LookupToken(c)
+            local b = dmhub.LookupToken(other)
+            if a == nil or b == nil or (not a.valid) or (not b.valid) then
+                return false
+            end
+            return RuleUtils.LimitedHiddenExcludes(b, a)
+        end
+    end,
+    help = {
+        name = "Limited Hidden Excludes",
+        type = "function",
+        desc = "Given a creature, true if this creature is hidden only from some creatures (Hidden From Some Creatures) and the given creature is not one of them.",
+        seealso = {"Hidden This Turn"},
     },
 }
 
@@ -4780,6 +4804,155 @@ creature.RegisterSymbol {
         type = "boolean",
         desc = "True if the creature has concealment from a source other than darkness: invisibility, the Concealment condition, a concealment zone or aura whose keyword is not Darkness, or concealing terrain.",
         seealso = {"Concealed", "Environment"},
+    }
+}
+
+--True if a keyword set (keyword -> true) names Magic or Psionic, which makes
+--the concealment it describes supernatural. nil or empty = mundane.
+--- @param keywords table<string, boolean>|nil
+--- @return boolean
+function creature.IsSupernaturalKeywordSet(keywords)
+    if type(keywords) ~= "table" then
+        return false
+    end
+    for k, v in pairs(keywords) do
+        if v == true then
+            local name = string.lower(ActivatedAbility.CanonicalKeyword(k))
+            if name == "magic" or name == "psionic" then
+                return true
+            end
+        end
+    end
+    return false
+end
+
+--The concealment keywords for a modifier entry from GetActiveModifiers (an
+--Invisibility or Bestow Condition modifier): the modifier's own, else those of
+--the ongoing effect it belongs to, else nil (mundane).
+--- @param entry table
+--- @param effectsTable table
+--- @return table<string, boolean>|nil
+local function ConcealmentKeywordsForModifierEntry(entry, effectsTable)
+    local own = entry.mod:try_get("concealmentKeywords")
+    if own ~= nil then
+        return own
+    end
+    local effectInstance = entry.ongoingEffect
+    if type(effectInstance) == "table" then
+        local effect = effectsTable[effectInstance.ongoingEffectid]
+        if effect ~= nil then
+            return effect:try_get("concealmentKeywords")
+        end
+    end
+    return nil
+end
+
+--True if the creature has concealment from a source that is not supernatural:
+--anything not tagged Magic or Psionic. The tags live on concealing auras and
+--zones (concealmentKeywords, stamped from the creating ability or the zone's
+--Environmental Keyword), on ongoing effects that grant Concealment, and on
+--Invisibility and Bestow Condition modifiers. Concealing terrain tiles, a
+--Concealment condition inflicted directly, and any source this cannot trace
+--count as mundane. Used by the Concealment global rule mod so "ignores
+--concealment granted by a supernatural effect" (Ignore Supernatural
+--Concealment, e.g. a Human's Supernatural Insight) still takes the bane when
+--something mundane also conceals the target.
+--- @return boolean
+function creature:HasConcealmentIgnoringSupernatural()
+    local effectsTable = GetTableCached("characterOngoingEffects") or {}
+
+    --Invisibility: same freshness rule as the _tmp_concealed refresh. Every
+    --Invisibility modifier marks concealment (none is filtered), so any one
+    --that is mundane makes it mundane.
+    if self:try_get("_tmp_concealedInvisibleUpdate", -10) >= dmhub.ngameupdate - 1 then
+        local foundSupernatural = false
+        for _,entry in ipairs(self:GetActiveModifiers()) do
+            if entry.mod.behavior == "invisibility" then
+                if creature.IsSupernaturalKeywordSet(ConcealmentKeywordsForModifierEntry(entry, effectsTable)) then
+                    foundSupernatural = true
+                else
+                    return true
+                end
+            end
+        end
+        if not foundSupernatural then
+            return true
+        end
+    end
+
+    --The Concealment condition: from ongoing effects, Bestow Condition
+    --modifiers, or a direct infliction (which records no source).
+    local concealment = CharacterCondition.conditionsByName["concealment"]
+    if concealment ~= nil and self:HasConcealmentCondition() then
+        local inflicted = self:try_get("inflictedConditions")
+        if inflicted ~= nil and inflicted[concealment.id] ~= nil then
+            return true
+        end
+
+        local foundSupernatural = false
+        for _,effectInstance in ipairs(self:ActiveOngoingEffects()) do
+            local effect = effectsTable[effectInstance.ongoingEffectid]
+            if effect ~= nil and effect.condition == concealment.id then
+                if creature.IsSupernaturalKeywordSet(effect:try_get("concealmentKeywords")) then
+                    foundSupernatural = true
+                else
+                    return true
+                end
+            end
+        end
+
+        for _,entry in ipairs(self:GetActiveModifiers()) do
+            local mod = entry.mod
+            if mod.behavior == "bestowcondition" and mod:try_get("conditionid") == concealment.id and mod:PassesFilter(self, entry) then
+                if creature.IsSupernaturalKeywordSet(ConcealmentKeywordsForModifierEntry(entry, effectsTable)) then
+                    foundSupernatural = true
+                else
+                    return true
+                end
+            end
+        end
+
+        if not foundSupernatural then
+            return true
+        end
+    end
+
+    local token = dmhub.LookupToken(self)
+    if token == nil then
+        return false
+    end
+
+    --Concealing auras and zones affecting the creature.
+    local aurasTouching = self:GetAurasAffecting(token)
+    if aurasTouching ~= nil then
+        for _,info in ipairs(aurasTouching) do
+            local instance = info.auraInstance
+            local ok, concealing = pcall(function() return instance:GetConcealment() end)
+            if ok and concealing and not creature.IsSupernaturalKeywordSet(instance:GetConcealmentKeywords()) then
+                return true
+            end
+        end
+    end
+
+    --Terrain tiles flagged as concealing are always mundane.
+    local ok, terrain = pcall(function() return token.hasTerrainConcealment end)
+    if ok and terrain == true then
+        return true
+    end
+
+    return false
+end
+
+creature.RegisterSymbol {
+    symbol = "concealedignoringsupernatural",
+    lookup = function(c)
+        return c:HasConcealmentIgnoringSupernatural()
+    end,
+    help = {
+        name = "Concealed Ignoring Supernatural",
+        type = "boolean",
+        desc = "True if the creature has concealment from a source that is not supernatural (not tagged Magic or Psionic): mundane zones, auras and terrain, and untagged invisibility or Concealment.",
+        seealso = {"Concealed", "Concealed Ignoring Darkness"},
     }
 }
 
@@ -7772,101 +7945,12 @@ function creature.TakeDamage(self, amount, note, info)
         if info.cast ~= nil then
             info.cast:RecordKill(self, 1)
         end
-        GameSystem.NotifyPlayObservers("threshold", self, "killed", {source = info.sourcedescription or note, cast = info.cast})
-
-        if self:IsDead() then
-            self.killingDamageType = string.lower(tostring(eventArg.damagetype or "untyped"))
-            self:RemoveAurasOnDeath()
-
-            if self:IsDead() then
-                self:ResetDeathSavingThrowStatus()
-            end
-
-            self:DispatchEvent("zerohitpoints", eventArg)
-
-            eventArg.victim = self
-            eventArg.usedability = eventArg.ability
-            eventArg.hasattacker = eventArg.attacker ~= nil
-
-            --Per-encounter combat stat: a dying monster records its own death for
-            --its initiative group (round-bucketed, so the victory screen can tell
-            --a group that fell entirely in round 1). Recorded with or without an
-            --attacker so environmental deaths count; minions never reach this
-            --path (their squad's losses are recorded in the minion branch above).
-            if not self:IsHero() then
-                local victimToken = dmhub.LookupToken(self)
-                if victimToken ~= nil then
-                    LiveEncounter.TrackHeroStats(victimToken.charid, "deaths")
-                end
-            end
-
-            if eventArg.attacker ~= nil then
-                --NOTE: We have to TriggerEvent here not DispatchEvent because
-                --DispatchEvent does not currently have support for dispatching
-                --creature objects and other self-referential objects.
-                eventArg.attacker:TriggerEvent("kill", eventArg)
-
-                --Monster Info: players learn about a monster type as they kill it
-                --(self-guarding, never throws; ignores hero victims itself).
-                MonsterKnowledge.RecordKill(self, eventArg.attacker, 1)
-
-                --Per-encounter combat stat: credit the killer. A non-hero victim
-                --is a "kill" (for a hero killer this feeds the hero roles; for a
-                --monster killer -- e.g. downing a hero's companion -- it routes to
-                --the monster's initiative group). A HERO victim is instead a
-                --"heroKill", the victory screen's Hero Slayer role. Minions are
-                --counted separately as minionKills and never reach this path.
-                --This runs once on the resolving client as the victim transitions
-                --to dead.
-                local killerToken = dmhub.LookupToken(eventArg.attacker)
-                if killerToken ~= nil then
-                    if not self:IsHero() then
-                        LiveEncounter.TrackHeroStats(killerToken.charid, "kills")
-                    else
-                        LiveEncounter.TrackHeroStats(killerToken.charid, "heroKills")
-                    end
-                end
-            end
-
-            if not self:IsHero() then
-                local killerLabel = nil
-                if eventArg.attacker ~= nil then
-                    local kClassInfo = eventArg.attacker:IsHero() and eventArg.attacker:GetClass() or nil
-                    killerLabel = kClassInfo and kClassInfo.name or eventArg.attacker:try_get("monster_type", "monster")
-                end
-                local killerAbility = nil
-                if eventArg.ability ~= nil then
-                    killerAbility = eventArg.ability.name
-                end
-                local roundNumber = nil
-                if dmhub.initiativeQueue ~= nil then
-                    roundNumber = dmhub.initiativeQueue.round
-                end
-                track("monster_killed", {
-                    monster = self:try_get("monster_type", "unknown"),
-                    role = self:try_get("role", ""),
-                    killer = killerLabel,
-                    killerAbility = killerAbility,
-                    damage = eventArg.damage,
-                    damageType = eventArg.damagetype or "untyped",
-                    roundNumber = roundNumber,
-                    dailyLimit = 50,
-                })
-            end
-
-            eventArg.victim = nil
-            eventArg.subject = nil
-
-            self:DispatchEvent("creaturedeath", eventArg)
-            
-            eventArg.attacker = nil
-            eventArg.hasattacker = nil
-
-            self:CancelConcentration()
-
-            if instadeath then
-                self:AddDeathSavingThrowFailure(3)
-            end
+        --Relentless: the creature strikes "before dying", so the rest of its death waits
+        --for that trigger to resolve (see creature:DeferDeathForRelentless).
+        if self:DefersDeathForRelentless() then
+            self:DeferDeathForRelentless(eventArg, info, note, instadeath)
+        else
+            self:FinishDeathFromDamage(eventArg, info, note, instadeath, true)
         end
     end
 
@@ -7889,6 +7973,234 @@ function creature.TakeDamage(self, amount, note, info)
         set = self:CurrentHitpoints(),
         disposition = "bad",
     }
+end
+
+--The part of a creature's death from damage that follows it reaching 0 Stamina: auras,
+--the zerohitpoints/creaturedeath events, kill credit and stats, concentration.
+--dispatchZero is false when zerohitpoints was already sent (a Relentless death).
+--- @param eventArg table the damage event TakeDamage built
+--- @param info table TakeDamage's info
+--- @param note string|nil
+--- @param instadeath boolean|nil
+--- @param dispatchZero boolean
+function creature:FinishDeathFromDamage(eventArg, info, note, instadeath, dispatchZero)
+    GameSystem.NotifyPlayObservers("threshold", self, "killed", {source = info.sourcedescription or note, cast = info.cast})
+
+    if self:IsDead() then
+        self.killingDamageType = string.lower(tostring(eventArg.damagetype or "untyped"))
+        self:RemoveAurasOnDeath()
+
+        if self:IsDead() then
+            self:ResetDeathSavingThrowStatus()
+        end
+
+        --A Relentless death already sent this event before waiting on it.
+        if dispatchZero then
+            self:DispatchEvent("zerohitpoints", eventArg)
+        end
+
+        eventArg.victim = self
+        eventArg.usedability = eventArg.ability
+        eventArg.hasattacker = eventArg.attacker ~= nil
+
+        --Per-encounter combat stat: a dying monster records its own death for
+        --its initiative group (round-bucketed, so the victory screen can tell
+        --a group that fell entirely in round 1). Recorded with or without an
+        --attacker so environmental deaths count; minions never reach this
+        --path (their squad's losses are recorded in the minion branch above).
+        if not self:IsHero() then
+            local victimToken = dmhub.LookupToken(self)
+            if victimToken ~= nil then
+                LiveEncounter.TrackHeroStats(victimToken.charid, "deaths")
+            end
+        end
+
+        if eventArg.attacker ~= nil then
+            --NOTE: We have to TriggerEvent here not DispatchEvent because
+            --DispatchEvent does not currently have support for dispatching
+            --creature objects and other self-referential objects.
+            eventArg.attacker:TriggerEvent("kill", eventArg)
+
+            --Monster Info: players learn about a monster type as they kill it
+            --(self-guarding, never throws; ignores hero victims itself).
+            MonsterKnowledge.RecordKill(self, eventArg.attacker, 1)
+
+            --Per-encounter combat stat: credit the killer. A non-hero victim
+            --is a "kill" (for a hero killer this feeds the hero roles; for a
+            --monster killer -- e.g. downing a hero's companion -- it routes to
+            --the monster's initiative group). A HERO victim is instead a
+            --"heroKill", the victory screen's Hero Slayer role. Minions are
+            --counted separately as minionKills and never reach this path.
+            --This runs once on the resolving client as the victim transitions
+            --to dead.
+            local killerToken = dmhub.LookupToken(eventArg.attacker)
+            if killerToken ~= nil then
+                if not self:IsHero() then
+                    LiveEncounter.TrackHeroStats(killerToken.charid, "kills")
+                else
+                    LiveEncounter.TrackHeroStats(killerToken.charid, "heroKills")
+                end
+            end
+        end
+
+        if not self:IsHero() then
+            local killerLabel = nil
+            if eventArg.attacker ~= nil then
+                local kClassInfo = eventArg.attacker:IsHero() and eventArg.attacker:GetClass() or nil
+                killerLabel = kClassInfo and kClassInfo.name or eventArg.attacker:try_get("monster_type", "monster")
+            end
+            local killerAbility = nil
+            if eventArg.ability ~= nil then
+                killerAbility = eventArg.ability.name
+            end
+            local roundNumber = nil
+            if dmhub.initiativeQueue ~= nil then
+                roundNumber = dmhub.initiativeQueue.round
+            end
+            track("monster_killed", {
+                monster = self:try_get("monster_type", "unknown"),
+                role = self:try_get("role", ""),
+                killer = killerLabel,
+                killerAbility = killerAbility,
+                damage = eventArg.damage,
+                damageType = eventArg.damagetype or "untyped",
+                roundNumber = roundNumber,
+                dailyLimit = 50,
+            })
+        end
+
+        eventArg.victim = nil
+        eventArg.subject = nil
+
+        self:DispatchEvent("creaturedeath", eventArg)
+        
+        eventArg.attacker = nil
+        eventArg.hasattacker = nil
+
+        self:CancelConcentration()
+
+        if instadeath then
+            self:AddDeathSavingThrowFailure(3)
+        end
+    end
+end
+
+--Relentless ("If X is reduced to 0 Stamina, they can make a free strike before dying. If the
+--target of the free strike is reduced to 0 Stamina, X is reduced to 1 Stamina instead.").
+--The free strike comes from the creature's own zerohitpoints trigger named "Relentless", and
+--its survive clause is a Set Stamina 1 on the caster in the trait's YAML. These functions make
+--the death itself wait for that trigger: auras, kill credit, creaturedeath, concentration and
+--the death stats happen only if the creature is still at 0 Stamina once it has resolved.
+
+--Longest a Relentless death waits for its trigger, in seconds.
+local RELENTLESS_DEATH_WAIT_LIMIT = 300
+
+--- True when this creature has a live "Relentless" trigger on dropping to 0 Stamina.
+--- @return boolean
+function creature:DefersDeathForRelentless()
+    if self:IsHero() then
+        return false
+    end
+    for _, entry in ipairs(self:GetActiveModifiers()) do
+        local m = entry.mod
+        if m:HasTriggeredEvent(self, "zerohitpoints", false) and m.triggeredAbility.name == "Relentless" then
+            return true
+        end
+    end
+    return false
+end
+
+--- Sends zerohitpoints (which offers the Relentless strike), then finishes the death only
+--- once this creature's triggers and casts have all resolved and it is still at 0 Stamina.
+--- @param eventArg table the damage event TakeDamage built
+--- @param info table TakeDamage's info
+--- @param note string|nil
+--- @param instadeath boolean|nil
+function creature:DeferDeathForRelentless(eventArg, info, note, instadeath)
+    local token = dmhub.LookupToken(self)
+    if token == nil or not token.valid then
+        self:FinishDeathFromDamage(eventArg, info, note, instadeath, true)
+        return
+    end
+
+    local charid = token.charid
+    local waitid = dmhub.GenerateGuid()
+
+    --The rest of the death runs from a copy without the wait id, so the events it
+    --sends later are not mistaken for answers to this wait.
+    local deathArg = table.shallow_copy(eventArg)
+
+    --Whichever machine resolves the trigger writes this id to eventWaitAcks when the
+    --cast finishes (or when the prompt is declined), so the wait works across machines.
+    eventArg.eventwaitid = waitid
+    eventArg.eventwaitcharid = charid
+    self:DispatchEvent("zerohitpoints", eventArg)
+
+    dmhub.Coroutine(function()
+        local startTime = dmhub.Time()
+        local acked = false
+        local sawActivity = false
+        local idleSince = nil
+        local outcome = nil
+        while outcome == nil do
+            coroutine.yield(0.1)
+            local tok = dmhub.GetTokenById(charid)
+            if mod.unloaded or tok == nil or (not tok.valid) or tok.properties == nil then
+                outcome = "gone"
+            elseif not tok.properties:IsDead() then
+                outcome = "survived"
+            else
+                local props = tok.properties
+                acked = acked or props:try_get("eventWaitAcks", {})[waitid] ~= nil
+
+                --Busy: a prompt still up, an accepted trigger queued, or a cast by this creature.
+                local busy = ActivatedAbility.TokenHasOtherActiveCasts(tok) or ActivatedAbility.HasDeferredCastFor(tok)
+                if not busy then
+                    for _, pending in pairs(props:GetAvailableTriggers() or {}) do
+                        if not pending.hostile then
+                            busy = true
+                            break
+                        end
+                    end
+                end
+                sawActivity = sawActivity or busy
+
+                local now = dmhub.Time()
+                if busy then
+                    idleSince = nil
+                else
+                    idleSince = idleSince or now
+                    if acked and now - idleSince >= 0.5 then
+                        outcome = "resolved"
+                    elseif (not sawActivity) and now - startTime >= 3 then
+                        outcome = "nothing fired"
+                    end
+                end
+                if outcome == nil and now - startTime >= RELENTLESS_DEATH_WAIT_LIMIT then
+                    outcome = "timed out"
+                end
+            end
+        end
+
+        printf("RELENTLESS:: death of %s: %s", charid, outcome)
+        if outcome == "gone" or outcome == "survived" then
+            return
+        end
+
+        local tok = dmhub.GetTokenById(charid)
+        if tok == nil or not tok.valid then
+            return
+        end
+        tok:ModifyProperties{
+            description = "Death",
+            execute = function()
+                local props = tok.properties
+                if props:IsDead() then
+                    props:FinishDeathFromDamage(deathArg, info, note, instadeath, false)
+                end
+            end,
+        }
+    end)
 end
 
 --The function above has several early returns, so the hook is called from this wrapper to cover all of them.
@@ -8536,8 +8848,13 @@ function creature:PersistentAbilities()
                         and (not targetToken.properties:IsDead())
                     if usable and targetToken ~= nil and persistence.inrange == true and selfToken ~= nil then
                         local range = ability:GetRange(self)
-                        if type(range) == "number" and selfToken:Distance(targetToken) > range then
-                            usable = false
+                        if type(range) == "number" then
+                            --Distance is nil when either token is off the map (a
+                            --hero who died and was despawned); that is out of range.
+                            local dist = selfToken:Distance(targetToken)
+                            if dist == nil or dist > range then
+                                usable = false
+                            end
                         end
                     end
                     if usable then
