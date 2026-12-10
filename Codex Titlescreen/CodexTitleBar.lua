@@ -940,6 +940,14 @@ if dmhub.whiteLabel == "crows" then
     g_appMenuName = "Crows"
 end
 
+--Crows's devtest menu: show the Codex cursors instead of the Crows ones, to compare them.
+--MouseCursorController.cs reads this id.
+local g_devtestCodexCursorSetting = setting{
+    id = "devtest:codexcursor",
+    default = false,
+    storage = "preference",
+}
+
 local function CreateCodexMenuItem(args)
     local iconPanel
 
@@ -8786,6 +8794,49 @@ local function CreateTopBar()
                         CreateSurveyDialog()
                     end,
                 }
+
+                return items
+            end,
+        },
+
+        --Crows only: options for trying things out while Crows is built. Owns its
+        --selfStyle.collapsed, so it honours the narrow-bar ladder like Developer.
+        CreateCodexMenuItem{
+            name = "devtest",
+            mainmenu = "always",
+            calculateVisibility = function(element)
+                element.selfStyle.collapsed = cond(dmhub.whiteLabel == "crows" and not BarFitMenuDropped(element), 0, 1)
+            end,
+            menuItems = function()
+                local codexCursor = g_devtestCodexCursorSetting:Get() == true
+                local items = {
+                    {
+                        text = "Crows cursor",
+                        check = not codexCursor,
+                        group = "cursor",
+                        click = function()
+                            g_devtestCodexCursorSetting:Set(false)
+                        end,
+                    },
+                    {
+                        text = "Codex cursor",
+                        check = codexCursor,
+                        group = "cursor",
+                        click = function()
+                            g_devtestCodexCursorSetting:Set(true)
+                        end,
+                    },
+                }
+
+                --rows the Crows mod adds (its zoo). rawget: the Crows mod is not
+                --loaded outside Crows, or before its base mod is set up.
+                local crowsDevtest = rawget(_G, "CrowsDevtest")
+                if crowsDevtest ~= nil and crowsDevtest.MenuItems ~= nil then
+                    for _,item in ipairs(crowsDevtest.MenuItems()) do
+                        item.group = item.group or "crows"
+                        items[#items+1] = item
+                    end
+                end
 
                 return items
             end,
