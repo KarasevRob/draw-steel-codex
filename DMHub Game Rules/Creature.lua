@@ -5716,8 +5716,8 @@ end
 
 --State a build leaves on the creature outside its lists, which other creatures can read.
 local function DerivedState(c)
-    return string.format("%s|%s|%s", tostring(rawget(c, "_tmp_concealed")), tostring(rawget(c, "_tmp_creaturesize")),
-        tostring(rawget(c, "_tmp_disguised")))
+    return string.format("%s|%s|%s|%s", tostring(rawget(c, "_tmp_concealed")), tostring(rawget(c, "_tmp_creaturesize")),
+        tostring(rawget(c, "_tmp_disguised")), tostring(rawget(c, "_tmp_disguiseKey")))
 end
 
 --True if two modifier lists hold the same entries: each pair is one table, or two tables
@@ -6551,6 +6551,8 @@ function creature:PumpRemoteInvokes()
 			if type(activityId) == "string" and type(reactionId) == "string" then
 				self:CompletePendingAIActivityReaction(activityId, reactionId)
 			end
+			--Release a turn start waiting on this trigger too.
+			self:AckEventWait(invoke:try_get("symbols"))
 		end
 	end
 end
@@ -6617,6 +6619,27 @@ local function BuildActiveModifiers(self)
 	end
 
     self._tmp_disguised = self:CalculateAttribute("disguised", 0)
+
+    --The newest active Disguise effect decides which stored look the token shows: the
+    --engine reads _tmp_disguiseKey. When that effect ends, the next newest one shows again.
+    local disguiseKey = nil
+    local disguiseTraits = nil
+    local newestSeq = nil
+    for _,cond in ipairs(self:ActiveOngoingEffects(true)) do
+        --A Disguise effect cast on an app build without stored looks turns on the old single
+        --disguise slot, even when the effect itself has no Disguised modifier.
+        if cond:try_get("disguiseLegacy") and self._tmp_disguised <= 0 then
+            self._tmp_disguised = 1
+        end
+        local key = cond:try_get("disguiseKey")
+        if key ~= nil and (newestSeq == nil or cond.seq > newestSeq) then
+            newestSeq = cond.seq
+            disguiseKey = key
+            disguiseTraits = cond:try_get("disguiseTraits")
+        end
+    end
+    self._tmp_disguiseKey = disguiseKey
+    self._tmp_disguiseTraits = disguiseTraits
 
 	return result
 end
@@ -9156,6 +9179,15 @@ function creature:ApplyOngoingEffect(ongoingEffectid, duration, casterInfo, opti
 
     result.casterSet = casterSet
 
+	--A Disguise behavior's effect carries the key of its look. Applying the same effect again gives it the new look.
+	if options.disguiseKey ~= nil then
+		result.disguiseKey = options.disguiseKey
+		result.disguiseTraits = options.disguiseTraits
+	end
+	if options.disguiseLegacy then
+		result.disguiseLegacy = true
+	end
+
 	if options.temporary_hitpoints ~= nil and options.temporary_hitpoints > 0 then
 		--TODO: Work out what happens if they already have temporary stamina
 		--and it's more than the new offer. For now we just override
@@ -9251,15 +9283,16 @@ function creature:GetBodyTrait(field)
 end
 
 --- Whether the creature currently wears another creature's body, and that body's value
---- for the trait. Uses the same tests that swap the token's art: a Transform modifier
---- showing its creature's visuals (_tmp_appearance), or a Disguise (e.g. a Stormwight's
---- animal form) while the disguised attribute is up. A disguise's traits are captured
---- from its source when it is cast (ActivatedAbilityDisguiseBehavior).
+--- for the trait. Checks the same things that swap the token's art, in order: a Transform
+--- modifier showing its creature's visuals, the newest Disguise effect, then the old
+--- single disguise while the disguised attribute is up. Disguise traits are captured when
+--- the disguise is cast (ActivatedAbilityDisguiseBehavior).
 --- @param field string
 --- @return boolean inForm, nil|string value
 function creature:GetFormBodyTrait(field)
+	local activeModifiers = self:GetActiveModifiers()
 	if self:has_key("transformInfo") then
-		for _,entry in ipairs(self:GetActiveModifiers()) do
+		for _,entry in ipairs(activeModifiers) do
 			local mod = entry.mod
 			if mod.behavior == "transform" and mod:try_get("gainCreatureVisuals") ~= false then
 				local monster = assets.monsters[self.transformInfo.transformid]
@@ -9270,8 +9303,14 @@ function creature:GetFormBodyTrait(field)
 		end
 	end
 
+	--GetActiveModifiers above made sure these are current.
+	if rawget(self, "_tmp_disguiseKey") ~= nil then
+		local keyedTraits = rawget(self, "_tmp_disguiseTraits")
+		return true, keyedTraits ~= nil and keyedTraits[field] or nil
+	end
+
 	local traits = self:try_get("disguiseTraits")
-	if traits ~= nil and self:CalculateAttribute("disguised", 0) > 0 then
+	if traits ~= nil and (rawget(self, "_tmp_disguised") or 0) > 0 then
 		return true, traits[field]
 	end
 
@@ -12477,24 +12516,73 @@ end
 
 creature.debugTriggerHandler = false
 
---Acknowledges an event dispatched with DispatchEventAndWait (MCDMCreature.lua),
---which may be waiting on another machine. `context` is the event info or the
---trigger symbols built from it; the wait id and the waiting creature's charid
---ride in it. Only this creature's own triggers answer the wait, so a reaction
---on some other creature cannot end it early. Written to the token so the waiting
---client sees it whichever machine resolved the trigger.
-function creature:AckEventWait(context)
+--An event's triggers may run on another machine (the one answering this creature's
+--prompts), so a wait on the event (MCDMCreature.lua) follows them on the token: each of
+--this creature's own triggers registers when it fires and is acknowledged when it resolves.
+
+--The wait id, if `context` (event info or trigger symbols) belongs to a wait on this
+--creature's token. Returns the wait id and the token, or nil.
+--- @param context any
+--- @return string|nil waitid
+--- @return CharacterToken|nil token
+local function EventWaitOnThisToken(self, context)
     if type(context) ~= "table" then
-        return
+        return nil, nil
     end
     local waitid = rawget(context, "eventwaitid")
     local charid = rawget(context, "eventwaitcharid")
     if type(waitid) ~= "string" or type(charid) ~= "string" then
-        return
+        return nil, nil
     end
 
     local token = dmhub.LookupToken(self)
     if token == nil or not token.valid or token.charid ~= charid then
+        return nil, nil
+    end
+    return waitid, token
+end
+
+--Drops entries older than 5 minutes, so these tables stay small. An entry is a
+--timestamp, or a table with one.
+local function PruneEventWaitEntries(entries)
+    for key,entry in pairs(entries) do
+        local timestamp = type(entry) == "table" and entry.timestamp or entry
+        if type(timestamp) ~= "number" or TimestampAgeInSeconds(timestamp) > 300 then
+            entries[key] = nil
+        end
+    end
+end
+
+--A trigger of this creature fired for an event something waits on: give it an id and
+--register it, so the wait holds until it resolves. The id rides in `symbols` (that
+--trigger's own copy) to every machine that runs its prompt or cast.
+--- @param symbols table
+function creature:BeginEventWaitFire(symbols)
+    local waitid, token = EventWaitOnThisToken(self, symbols)
+    if waitid == nil or token == nil then
+        return
+    end
+
+    local fireid = dmhub.GenerateGuid()
+    symbols.eventwaitfireid = fireid
+    token:ModifyProperties{
+        description = "Trigger Fired",
+        undoable = false,
+        execute = function()
+            local fires = self:get_or_add("eventWaitFires", {})
+            PruneEventWaitEntries(fires)
+            fires[fireid] = {waitid = waitid, timestamp = dmhub.serverTimeMilliseconds}
+        end,
+    }
+end
+
+--A trigger registered by BeginEventWaitFire has resolved: its cast finished, or it
+--ended without one (declined, expired, nothing left to target).
+--- @param context any the trigger's symbols
+function creature:AckEventWait(context)
+    local waitid, token = EventWaitOnThisToken(self, context)
+    local fireid = type(context) == "table" and rawget(context, "eventwaitfireid") or nil
+    if waitid == nil or token == nil or type(fireid) ~= "string" then
         return
     end
 
@@ -12502,14 +12590,39 @@ function creature:AckEventWait(context)
         description = "Acknowledge Event",
         undoable = false,
         execute = function()
+            --An ack lives as long as its trigger's entry. Pruned by its own age, it
+            --could vanish while a slow answer to another prompt still holds the wait.
             local acks = self:get_or_add("eventWaitAcks", {})
-            --prune old acknowledgements so the table stays small.
-            for key,timestamp in pairs(acks) do
-                if type(timestamp) ~= "number" or TimestampAgeInSeconds(timestamp) > 300 then
-                    acks[key] = nil
+            local fires = self:try_get("eventWaitFires", {})
+            for ackedid in pairs(acks) do
+                if fires[ackedid] == nil then
+                    acks[ackedid] = nil
                 end
             end
-            acks[waitid] = dmhub.serverTimeMilliseconds
+            acks[fireid] = dmhub.serverTimeMilliseconds
+        end,
+    }
+end
+
+--A pass of TriggerEvent has run this creature's triggers for an event something waits
+--on. Every trigger it fired registered first, so once the waiter sees the pass it
+--knows every trigger it has to wait for. Local-only triggers run in their own pass.
+--- @param info any the event info
+--- @param localFilter nil|string the pass's filter (see TriggerEvent)
+function creature:RecordEventWaitPass(info, localFilter)
+    local waitid, token = EventWaitOnThisToken(self, info)
+    if waitid == nil or token == nil then
+        return
+    end
+
+    local passKey = waitid .. cond(localFilter == "localOnly", ":local", ":main")
+    token:ModifyProperties{
+        description = "Event Triggers Run",
+        undoable = false,
+        execute = function()
+            local passes = self:get_or_add("eventWaitPasses", {})
+            PruneEventWaitEntries(passes)
+            passes[passKey] = dmhub.serverTimeMilliseconds
         end,
     }
 end
@@ -12547,7 +12660,6 @@ function creature:TriggerEvent(eventName, info, alreadyTriggeredOnOthers, localF
 
 	local mods = self:GetActiveModifiers()
 	local result = false
-	local firedBefore = TriggeredAbility.FiredCount()
 
     --Remote (relayed) events always collect the per-ability gate results so
     --the TRIGGERRELAY:: trail shows why a relayed event did or did not prompt.
@@ -12564,14 +12676,9 @@ function creature:TriggerEvent(eventName, info, alreadyTriggeredOnOthers, localF
 		end
 	end
 
-	--A DispatchEventAndWait caller is waiting on this event, and none of this
-	--creature's triggers fired (every one failed a condition or gate), so
-	--nothing will finish to release it: release it now. The "localOnly" pass is
-	--skipped because the relayed "skipLocal" pass still has to run elsewhere.
-	if localFilter ~= "localOnly" and type(info) == "table" and rawget(info, "eventwaitid") ~= nil
-		and TriggeredAbility.FiredCount() == firedBefore then
-		self:AckEventWait(info)
-	end
+	--If a turn start waits on this event, record that this pass is done. The triggers
+	--it fired have registered by now, so the waiter knows what to wait for.
+	self:RecordEventWaitPass(info, localFilter)
 
 	result = self:RemoveOngoingEffectsOnTrigger(eventName, info) or result
 
@@ -13154,6 +13261,31 @@ function creature:GetAIReactionDeliveryStatus(activityId)
     return pending, description, failure
 end
 
+--Which TriggerEvent passes an event runs on this creature: local-only triggers fire on this
+--machine, the rest ("main") wherever its prompts are answered. Shared with the waits on an
+--event (MCDMCreature.lua), so a wait expects exactly the passes DispatchEvent runs.
+--- @param eventName string
+--- @param info nil|table the event info
+--- @return boolean hasLocal
+--- @return boolean hasMain
+--- @return string[] mainNames names of the main-pass triggers, for the relay log
+function creature:EventTriggerPasses(eventName, info)
+	local targetsOther = info ~= nil and info.subject ~= nil
+	local hasLocal = false
+	local hasMain = false
+	local mainNames = {}
+	for _,entry in ipairs(self:GetActiveModifiers()) do
+		if entry.mod:HasTriggeredEvent(self, eventName, targetsOther, "localOnly") then
+			hasLocal = true
+		end
+		if entry.mod:HasTriggeredEvent(self, eventName, targetsOther, "skipLocal") then
+			hasMain = true
+			mainNames[#mainNames+1] = entry.mod.triggeredAbility.name
+		end
+	end
+	return hasLocal, hasMain, mainNames
+end
+
 function creature:DispatchEvent(eventName, info)
     StampEventCause(info)
 
@@ -13172,29 +13304,11 @@ function creature:DispatchEvent(eventName, info)
 
 	local mods = self:GetActiveModifiers()
 	local targetsOther = info ~= nil and info.subject ~= nil
+	local hasLocalOnlyTrigger, hasTrigger, abilityNames = self:EventTriggerPasses(eventName, info)
 
-	-- Check for local-only triggers that must fire on this machine regardless of controller.
-	local hasLocalOnlyTrigger = false
-	for i,mod in ipairs(mods) do
-		if mod.mod:HasTriggeredEvent(self, eventName, targetsOther, "localOnly") then
-			hasLocalOnlyTrigger = true
-			break
-		end
-	end
-
-	-- Fire local-only triggers immediately on this machine.
+	-- Fire local-only triggers immediately on this machine, whoever controls the creature.
 	if hasLocalOnlyTrigger then
 		self:TriggerEvent(eventName, info, triggeredOnOthers, "localOnly")
-	end
-
-	-- Check for non-local triggers that need normal dispatch.
-	local hasTrigger = false
-	local abilityNames = {}
-	for i,mod in ipairs(mods) do
-		if mod.mod:HasTriggeredEvent(self, eventName, targetsOther, "skipLocal") then
-			hasTrigger = true
-			abilityNames[#abilityNames+1] = mod.mod.triggeredAbility.name
-		end
 	end
 
 	if hasTrigger == false then
