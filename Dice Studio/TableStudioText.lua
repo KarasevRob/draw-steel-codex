@@ -1,8 +1,6 @@
 local mod = dmhub.GetModLoading()
 
---Text for the Table Studio panel (TableStudio.lua). Signed off 2026-11-19 in the mockup
---(draw-steel-codex/ui-mockup/table-studio.html; keys listed in TABLE_STUDIO_PLAN.md), except the
---entries marked DRAFT below, which are written for the build and still to be signed off.
+--Text for building dice UI. Internal/Development only. Not shown to end users.
 
 local text = UIText.Define("TableStudioText")
 
@@ -118,7 +116,6 @@ text("tablestudio.access.golive", [[This saves version {n} and sets it live.]])
 text("tablestudio.setlive.nobody", [[Nobody gets it until you change Who Gets It.]])
 
 ----------------------------------------------------------------------
---DRAFT (2026-11-19): written for the build, not yet signed off.
 
 text("tablestudio.tex.datamapuploaded", [[Data map, {size}, uploaded]])
 

@@ -5062,17 +5062,27 @@ local function AbilityHeading(args)
                         click = function()
                             element.popup = nil
 
-                            element.root:AddChild(innateAbility:ShowEditActivatedAbilityDialog{
+                            --The dialog edits a copy, which is swapped in on close. ModifyProperties only
+                            --uploads changes made inside execute, so edits made in place would never save.
+                            local editCopy = DeepCopy(innateAbility)
+                            element.root:AddChild(editCopy:ShowEditActivatedAbilityDialog{
                                 close = function()
-                                    --resolved at close time, as the original g_token read was.
-                                    local tok = CasterToken()
-                                    if tok == nil then
+                                    --The token is looked up when the dialog closes. If another creature
+                                    --is selected by then, nothing below matches and nothing is saved.
+                                    local token = CasterToken()
+                                    if token == nil then
                                         return
                                     end
-                                    tok:ModifyProperties{
+                                    token:ModifyProperties{
                                         description = "Edit Innate Ability",
                                         execute = function()
-                                            tok.properties.innateActivatedAbilities = tok.properties.innateActivatedAbilities
+                                            local abilities = token.properties.innateActivatedAbilities
+                                            for i, ability in ipairs(abilities) do
+                                                if ability.guid == editCopy.guid then
+                                                    abilities[i] = editCopy
+                                                    break
+                                                end
+                                            end
                                         end,
                                     }
                                 end,
@@ -16044,7 +16054,10 @@ CreateAbilityController = function()
             if (g_currentAbility.targetType == "map" or g_currentAbility.targetType == "all") and dmhub.initiativeQueue ~= nil and (not dmhub.initiativeQueue.hidden) then
                 local casterFloorIndex = g_token.floorIndex
                 for tokenid,targetToken in pairs(targetTokens) do
-                    if not targetToken.isObject then
+                    --Creatures set to "treat as object" are usually not in
+                    --initiative, so they skip this check the same as real objects.
+                    local treatAsObject = targetToken.properties ~= nil and targetToken.properties:try_get("treatAsObject", false)
+                    if not targetToken.isObject and not treatAsObject then
                         local isOtherFloor = targetToken.floorIndex ~= casterFloorIndex
                         local requireInitiative = g_currentAbility.targetType == "map" or isOtherFloor
 
@@ -16058,10 +16071,23 @@ CreateAbilityController = function()
                 end
             end
             if not pathfinding then
+                --Enemies only in the partner burst are checked from the partner's burst: sight and
+                --line of effect run from the Beastheart, not from a companion that may not see them.
+                local partnerOnly = g_pointTargeting.partnerOnlyTokenIds
+                local partnerSymbols = nil
+                if partnerOnly ~= nil then
+                    partnerSymbols = table.shallow_copy(g_currentSymbols)
+                    partnerSymbols.targetArea = g_pointTargeting.partnerShape
+                    partnerSymbols.burstSightToken = g_pointTargeting.partnerCasterToken
+                end
                 for k, tok in pairs(targetTokens) do
+                    local filterSymbols = g_currentSymbols
+                    if partnerOnly ~= nil and partnerOnly[tok.charid] then
+                        filterSymbols = partnerSymbols or g_currentSymbols
+                    end
                     -- "Can Target Self" flag lets the caster appear among its own candidates
                     -- alongside others (self OR adjacent in one prompt); see ActivatedAbility:TargetPassesFilter.
-                    if (selfTarget or tok.charid ~= g_token.charid or g_token.properties:CalculateNamedCustomAttribute("Can Target Self") > 0) and g_currentAbility:TargetPassesFilter(g_token, tok, g_currentSymbols) then
+                    if (selfTarget or tok.charid ~= g_token.charid or g_token.properties:CalculateNamedCustomAttribute("Can Target Self") > 0) and g_currentAbility:TargetPassesFilter(g_token, tok, filterSymbols) then
                         filteredTargets[k] = tok
                     end
                 end

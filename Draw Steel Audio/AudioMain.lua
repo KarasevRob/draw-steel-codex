@@ -132,7 +132,8 @@ audio.SoundEvent{
     name = "Mouse.Hover",
     mixgroup = "ui",
     sounds = {"Mouse_Hover_Generic_v1_01.wav"},
-    volume = 0.5,
+    volume = 1.2,
+    pitchRand = 0.2,
 }
 
 --Director Pasume/Resume Game
@@ -228,7 +229,7 @@ audio.SoundEvent{
     name = "Notify.Diceroll",
     mixgroup = "dice",
     sounds = {"Notify_DiceRoll_v3_01.wav","Notify_DiceRoll_v3_02.wav","Notify_DiceRoll_v3_03.wav"},
-    volume = 0.20,
+    volume = 0.10,
     pitchRand = 0.2,
     ignoreDuplicates = 1,
 
@@ -645,7 +646,7 @@ audio.SoundEvent{
     name = "Ability.Reanimate_Start",
     mixgroup = "gameplay",
     sounds = {"Abl_RaiseDead_Start_01.wav","Abl_RaiseDead_Start_02.wav","Abl_RaiseDead_Start_03.wav"},
-    volume = 0.5,
+    volume = 0.25,
     pitchRand = 0.05,
 }
 
@@ -894,7 +895,7 @@ audio.SoundEvent{
     name = "Attack.Hit",
     mixgroup = "damage",
     sounds = {"Atk_Hit/Atk_Hit_Gnrc_v1_01.wav","Atk_Hit/Atk_Hit_Gnrc_v1_02.wav","Atk_Hit/Atk_Hit_Gnrc_v1_03.wav","Atk_Hit/Atk_Hit_Gnrc_v1_04.wav"},
-    volume = 0.7,
+    volume = 0.5,
     ignoreDuplicates = 0.2,
     pitchRand = 0.2,
 }
@@ -903,7 +904,7 @@ audio.SoundEvent{
     name = "Attack.Hit_Ranged",
     mixgroup = "damage",
     sounds = {"Atk_Hit/Atk_Hit_Gnrc_Ranged_v1_01.wav","Atk_Hit/Atk_Hit_Gnrc_Ranged_v1_02.wav","Atk_Hit/Atk_Hit_Gnrc_Ranged_v1_03.wav","Atk_Hit/Atk_Hit_Gnrc_Ranged_v1_04.wav"},
-    volume = 0.7,
+    volume = 0.5,
     ignoreDuplicates = 0.2,
     pitchRand = 0.2,
 }
@@ -912,7 +913,7 @@ audio.SoundEvent{
     name = "Attack.Hit_acid",
     mixgroup = "damage",
     sounds = {"Atk_Hit/Atk_Hit_Acid_v1_01.wav","Atk_Hit/Atk_Hit_Acid_v1_02.wav","Atk_Hit/Atk_Hit_Acid_v1_03.wav","Atk_Hit/Atk_Hit_Acid_v1_04.wav"},
-    volume = 0.7,
+    volume = 0.5,
     ignoreDuplicates = 0.2,
     pitchRand = 0.2,
 }
@@ -921,7 +922,7 @@ audio.SoundEvent{
     name = "Attack.Hit_cold",
     mixgroup = "damage",
     sounds = {"Atk_Hit/Atk_Hit_Cold_v1_01.wav","Atk_Hit/Atk_Hit_Cold_v1_02.wav","Atk_Hit/Atk_Hit_Cold_v1_03.wav","Atk_Hit/Atk_Hit_Cold_v1_04.wav","Atk_Hit/Atk_Hit_Cold_v1_05.wav"},
-    volume = 0.7,
+    volume = 0.5,
     ignoreDuplicates = 0.2,
     pitchRand = 0.2,
 }
@@ -930,7 +931,7 @@ audio.SoundEvent{
     name = "Attack.Hit_corruption",
     mixgroup = "damage",
     sounds = {"Atk_Hit/Atk_Hit_Corruption_v1_01.wav","Atk_Hit/Atk_Hit_Corruption_v1_02.wav","Atk_Hit/Atk_Hit_Corruption_v1_03.wav","Atk_Hit/Atk_Hit_Corruption_v1_04.wav"},
-    volume = 0.7,
+    volume = 0.5,
     ignoreDuplicates = 0.2,
     pitchRand = 0.2,
 }
@@ -939,7 +940,7 @@ audio.SoundEvent{
     name = "Attack.Hit_fire",
     mixgroup = "damage",
     sounds = {"Atk_Hit/Atk_Hit_Fire_v1_01.wav","Atk_Hit/Atk_Hit_Fire_v1_02.wav","Atk_Hit/Atk_Hit_Fire_v1_03.wav","Atk_Hit/Atk_Hit_Fire_v1_04.wav"},
-    volume = 0.7,
+    volume = 0.5,
     ignoreDuplicates = 0.2,
     pitchRand = 0.2,
 }
@@ -948,7 +949,7 @@ audio.SoundEvent{
     name = "Attack.Hit_holy",
     mixgroup = "damage",
     sounds = {"Atk_Hit/Atk_Hit_Holy_v2_01.wav","Atk_Hit/Atk_Hit_Holy_v2_02.wav","Atk_Hit/Atk_Hit_Holy_v2_03.wav","Atk_Hit/Atk_Hit_Holy_v2_04.wav"},
-    volume = 0.6,
+    volume = 0.4,
     ignoreDuplicates = 0.2,
     pitchRand = 0.2,
 }
@@ -957,7 +958,7 @@ audio.SoundEvent{
     name = "Attack.Hit_lightning",
     mixgroup = "damage",
     sounds = {"Atk_Hit/Atk_Hit_Lightning_v1_01.wav","Atk_Hit/Atk_Hit_Lightning_v1_02.wav","Atk_Hit/Atk_Hit_Lightning_v1_03.wav","Atk_Hit/Atk_Hit_Lightning_v1_04.wav"},
-    volume = 0.7,
+    volume = 0.5,
     ignoreDuplicates = 0.2,
     pitchRand = 0.2,
 }
@@ -966,7 +967,7 @@ audio.SoundEvent{
     name = "Attack.Hit_poison",
     mixgroup = "damage",
     sounds = {"Atk_Hit/Atk_Hit_Poison_v1_01.wav","Atk_Hit/Atk_Hit_Poison_v1_02.wav","Atk_Hit/Atk_Hit_Poison_v1_03.wav"},
-    volume = 0.7,
+    volume = 0.5,
     ignoreDuplicates = 0.2,
     pitchRand = 0.2,
 }
@@ -975,7 +976,7 @@ audio.SoundEvent{
     name = "Attack.Hit_psychic",
     mixgroup = "damage",
     sounds = {"Atk_Hit/Atk_Hit_Psychic_v2_01.wav","Atk_Hit/Atk_Hit_Psychic_v2_02.wav","Atk_Hit/Atk_Hit_Psychic_v2_03.wav","Atk_Hit/Atk_Hit_Psychic_v2_04.wav"},
-    volume = 0.7,
+    volume = 0.5,
     ignoreDuplicates = 0.2,
     pitchRand = 0.2,
 }
@@ -984,7 +985,7 @@ audio.SoundEvent{
     name = "Attack.Hit_sonic",
     mixgroup = "damage",
     sounds = {"Atk_Hit/Atk_Hit_Sonic_v1_01.wav","Atk_Hit/Atk_Hit_Sonic_v1_02.wav","Atk_Hit/Atk_Hit_Sonic_v1_03.wav","Atk_Hit/Atk_Hit_Sonic_v1_04.wav"},
-    volume = 0.7,
+    volume = 0.5,
     ignoreDuplicates = 0.2,
     pitchRand = 0.2,
 }
@@ -995,7 +996,7 @@ audio.SoundEvent{
     name = "Attack.Enviro",
     mixgroup = "damage",
     sounds = {"Atk_Enviro_Gnrc_v1_01.wav"},
-    volume = 0.7,
+    volume = 0.5,
     ignoreDuplicates = 0.2,
 }
 
@@ -1266,6 +1267,7 @@ DiceImpactFamilies.families = {
     { id = "Leafy",      text = "Leafy",            suffix = "Leafy" },
     { id = "Squishy",      text = "Squishy",            suffix = "Squishy" },
     { id = "Cheesy",      text = "Cheesy",            suffix = "Cheesy" },
+    { id = "Sizzle",      text = "Sizzle",            suffix = "Sizzle" },
 }
 
 -- Look up a family by id. Returns the default (copper) family for a nil/unknown id so a stale
@@ -1486,7 +1488,92 @@ audio.SoundEvent{
 }
 
 
+--Duality Dice Impacts
 
+audio.SoundEvent{
+    name = "DiceImp.Hard_Sizzle",
+    mixgroup = "dice",
+        play = function(instance)
+        audio.FireSoundEvent("DiceImp.Hard_Duality_Hard_Char")
+        audio.FireSoundEvent("DiceImp.Hard_Duality_Hard_Trans_Wood")
+        end,      
+   }
+
+
+
+audio.SoundEvent{
+    name = "DiceImp.Mild_Sizzle",
+    mixgroup = "dice",
+     play = function(instance)
+        audio.FireSoundEvent("DiceImp.Mild_Duality_Hard_Char")
+        audio.FireSoundEvent("DiceImp.Mild_Duality_Hard_Trans_Wood")
+        end, 
+}
+
+audio.SoundEvent{
+    name = "DiceImp.Soft_Sizzle",
+    mixgroup = "dice",
+    play = function(instance)
+        audio.FireSoundEvent("DiceImp.Soft_Duality_Hard_Char")
+        audio.FireSoundEvent("DiceImp.Soft_Duality_Hard_Trans_Wood")
+        end, 
+}
+
+
+--Duality Dice Impact Layers
+
+
+audio.SoundEvent{
+    name = "DiceImp.Hard_Duality_Hard_Char",
+    mixgroup = "dice",
+    sounds = {"dice/Duality/DiceImp_Duality_Hard_Char_01.wav","dice/Duality/DiceImp_Duality_Hard_Char_02.wav","dice/Duality/DiceImp_Duality_Hard_Char_03.wav","dice/Duality/DiceImp_Duality_Hard_Char_04.wav","dice/Duality/DiceImp_Duality_Hard_Char_05.wav","dice/Duality/DiceImp_Duality_Hard_Char_06.wav"},
+    volume = 0.05,
+    pitchRand = 0.15,
+}
+
+
+audio.SoundEvent{
+    name = "DiceImp.Hard_Duality_Hard_Trans_Wood",
+    mixgroup = "dice",
+    sounds = {"dice/Duality/DiceImp_Duality_Hard_Trans_Wood_01.wav","dice/Duality/DiceImp_Duality_Hard_Trans_Wood_02.wav","dice/Duality/DiceImp_Duality_Hard_Trans_Wood_03.wav","dice/Duality/DiceImp_Duality_Hard_Trans_Wood_04.wav","dice/Duality/DiceImp_Duality_Hard_Trans_Wood_05.wav","dice/Duality/DiceImp_Duality_Hard_Trans_Wood_06.wav"},
+    volume = 0.2,
+    pitchRand = 0.1,
+}
+
+audio.SoundEvent{
+    name = "DiceImp.Mild_Duality_Hard_Char",
+    mixgroup = "dice",
+    sounds = {"dice/Duality/DiceImp_Duality_Mild_Char_01.wav","dice/Duality/DiceImp_Duality_Mild_Char_02.wav","dice/Duality/DiceImp_Duality_Mild_Char_03.wav","dice/Duality/DiceImp_Duality_Mild_Char_04.wav","dice/Duality/DiceImp_Duality_Mild_Char_05.wav","dice/Duality/DiceImp_Duality_Mild_Char_06.wav"},
+    volume = 0.01,
+    pitchRand = 0.2,
+}
+
+
+audio.SoundEvent{
+    name = "DiceImp.Mild_Duality_Hard_Trans_Wood",
+    mixgroup = "dice",
+    sounds = {"dice/Duality/DiceImp_Duality_Mild_Trans_Wood_01.wav","dice/Duality/DiceImp_Duality_Mild_Trans_Wood_02.wav","dice/Duality/DiceImp_Duality_Mild_Trans_Wood_03.wav","dice/Duality/DiceImp_Duality_Mild_Trans_Wood_04.wav","dice/Duality/DiceImp_Duality_Mild_Trans_Wood_05.wav","dice/Duality/DiceImp_Duality_Mild_Trans_Wood_06.wav"},
+    volume = 0.1,
+    pitchRand = 0.1,
+}
+
+
+audio.SoundEvent{
+    name = "DiceImp.Soft_Duality_Hard_Char",
+    mixgroup = "dice",
+    sounds = {"dice/Duality/DiceImp_Duality_Soft_Char_01.wav","dice/Duality/DiceImp_Duality_Soft_Char_02.wav","dice/Duality/DiceImp_Duality_Soft_Char_03.wav","dice/Duality/DiceImp_Duality_Soft_Char_04.wav","dice/Duality/DiceImp_Duality_Soft_Char_05.wav","dice/Duality/DiceImp_Duality_Soft_Char_06.wav"},
+    volume = 0.01,
+    pitchRand = 0.2,
+}
+
+
+audio.SoundEvent{
+    name = "DiceImp.Soft_Duality_Hard_Trans_Wood",
+    mixgroup = "dice",
+    sounds = {"dice/Duality/DiceImp_Duality_Soft_Trans_Wood_01.wav","dice/Duality/DiceImp_Duality_Soft_Trans_Wood_02.wav","dice/Duality/DiceImp_Duality_Soft_Trans_Wood_03.wav","dice/Duality/DiceImp_Duality_Soft_Trans_Wood_04.wav","dice/Duality/DiceImp_Duality_Soft_Trans_Wood_05.wav","dice/Duality/DiceImp_Duality_Soft_Trans_Wood_06.wav"},
+    volume = 0.1,
+    pitchRand = 0.1,
+}
 
 
 
@@ -1867,7 +1954,8 @@ audio.SoundEvent{
     name = "UI.FrontEnd_SlideIn",
     mixgroup = "ui",
     sounds = {"FrontEnd_SlideIn_v1_01.wav"},
-    volume = 0.3,
+    volume = 0.1,
+    pitchRand = 0.2,
 }
 
 

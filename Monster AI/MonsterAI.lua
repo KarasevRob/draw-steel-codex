@@ -4213,6 +4213,17 @@ function MonsterAI:MoveToken(token, loc, options, continueIfActorDies, plannedPa
     return result, true
 end
 
+--- True when the creature has line of effect to the square at loc, aura walls
+--- included. Use this to aim an area's centre: GetLineOfSight with a square
+--- ignores walls made by auras, such as a Walking Boulder's Pile Up.
+--- @param token CharacterToken
+--- @param loc Loc
+--- @param pierceWalls? number How many thin walls the line may pass through.
+--- @return boolean
+function MonsterAI.HasLineOfEffectToSquare(token, loc, pierceWalls)
+    return token:GetLineOfSightToSpace(loc, pierceWalls) > 0
+end
+
 -- Engine Distance measures only the horizontal footprint. Draw Steel uses
 -- free diagonals in 3D, measured between the creatures' occupied squares.
 -- Absolute altitude includes floor elevation and mounted riders.
@@ -5731,6 +5742,16 @@ function MonsterAI:PlayTurnCoroutine(initiativeid)
             turn = initiativeid,
             round = queue.round,
         })
+		--A hero's critical hit on this turn (an opportunity attack that killed the
+		--last monster) gives them a main action to take now. The grant lasts only
+		--until this turn ends, so the turn waits for it (EQ8KSCYK).
+		if self:try_get("_tmp_abortTurn") == nil and TurnStillCurrent(initiativeid)
+			and MonsterAI.PendingHeroImmediateAction() ~= nil then
+			local completed, reason = self:WaitForHeroCasts()
+			if not completed then
+				self._tmp_abortTurn = reason
+			end
+		end
 		if self:try_get("_tmp_abortTurn") == nil and not TurnStillCurrent(initiativeid) then
 			self._tmp_abortTurn = g_abortTurnTaken
 		end
@@ -6018,7 +6039,15 @@ function MonsterAI.PendingHeroImmediateAction()
             local grants = token.properties:GetImmediateActionGrants(true)
             if #grants > 0 then
                 local source = grants[1].source
-                return {casterToken = token, ability = {name = (source ~= nil and source ~= "") and source or "extra action"}}
+                if source == nil or source == "" then
+                    source = "extra action"
+                end
+                return {
+                    casterToken = token,
+                    ability = {name = source},
+                    --the banner: why the monsters have stopped.
+                    waitText = string.format("%s Waiting for %s to take a main action", source, token.name or "a hero"),
+                }
             end
         end
     end
@@ -6118,7 +6147,7 @@ function MonsterAI:WaitForHeroCasts(timeout, excludeCo, since)
                 break
             end
             local caster = info.casterToken
-            MonsterAI.SetWaiting("cast", string.format("Waiting for %s's %s",
+            MonsterAI.SetWaiting("cast", info.waitText or string.format("Waiting for %s's %s",
                 caster.name or "a hero", info.ability ~= nil and info.ability.name or "ability"),
                 {charid = caster.charid})
         end
@@ -10131,12 +10160,12 @@ function MonsterAI:FindSynthesizedCubePlan(token, ability)
         local checked = {}
         self:ExecuteWithTheoreticalMovementLoc(token, pathInfo.loc, function()
             for _,enemy in ipairs(self.enemyTokens or {}) do
-                --The caster needs line of effect to the cube's centre from the
-                --planned spot; targets inside are then filtered from that centre.
+                --The caster needs line of effect to the cube's centre from the planned
+                --spot, aura walls included; targets inside are then filtered from that centre.
                 if IsLiveSynthesizedTarget(enemy)
                     and MonsterAI.TargetDistance(token, enemy) <= range
                     and not checked[enemy.loc.str]
-                    and token:GetLineOfSight(enemy.loc, pierceWalls) > 0 then
+                    and MonsterAI.HasLineOfEffectToSquare(token, enemy.loc, pierceWalls) then
                     checked[enemy.loc.str] = true
                     local area = BuildSynthesizedArea(token, ability, "cube", enemy.loc, pathInfo.loc)
                     local targets, enemies, allies = self:SynthesizedTargetsInArea(token, ability, area)
