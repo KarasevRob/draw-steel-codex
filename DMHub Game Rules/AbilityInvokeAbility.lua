@@ -1552,9 +1552,10 @@ function ActivatedAbilityInvokeAbilityBehavior:CastInvoke(ability, casterToken, 
                                 end
                             end
 
+                            --An ally chooses not to resist, so its stability is ignored.
                             local stability = target.token.properties:Stability()
                             local stabilityIgnored = false
-                            if stability ~= 0 and casterToken.properties:CalculateNamedCustomAttribute("Ignore Stability") > 0 then
+                            if stability ~= 0 and (casterToken:IsFriend(target.token) or casterToken.properties:CalculateNamedCustomAttribute("Ignore Stability") > 0) then
                                 stability = 0
                                 stabilityIgnored = true
                                 adjustments[#adjustments+1] = "Ignoring Stability"
@@ -1682,6 +1683,17 @@ function ActivatedAbilityInvokeAbilityBehavior:CastInvoke(ability, casterToken, 
                         if actingFromId ~= nil and invokerToken ~= nil and invokerToken.charid == casterToken.charid then
                             abilityClone.actingFromTokenId = actingFromId
                             abilityClone.actingFromInherited = true
+                        end
+
+                        --Which of the striker's own actions this clone is made inside, for Critical
+                        --Hit: a free strike from Psi Blade is part of a maneuver and cannot crit. A
+                        --clone that pays its own action is that action, and one another creature casts
+                        --(an ally's granted free strike) is no action of the striker's at all.
+                        if invokerToken ~= nil and invokerToken.charid == casterToken.charid
+                            and (abilityClone:ActionResource() == nil or self:try_get("suppressInvokedActionCost", false)) then
+                            abilityClone.partOfActionResourceId = ability:try_get("partOfActionResourceId") or ability:ActionResource()
+                        else
+                            abilityClone.partOfActionResourceId = nil
                         end
 
                         --The caster's own free follow-up (like A Squad Unto Myself's attack) is part
@@ -3206,9 +3218,10 @@ function AbilityInvocation:Invoke()
 		local sizeDifferenceBonus = 0
 		-- Big Versus Little check
 
+		--An ally chooses not to resist, so its stability is ignored.
 		local stability = targetToken.properties:Stability()
 		local stabilityIgnored = false
-		if stability ~= 0 and pusherToken.properties:CalculateNamedCustomAttribute("Ignore Stability") > 0 then
+		if stability ~= 0 and (pusherToken:IsFriend(targetToken) or pusherToken.properties:CalculateNamedCustomAttribute("Ignore Stability") > 0) then
 			stability = 0
 			stabilityIgnored = true
 			adjustments[#adjustments+1] = "Ignoring Stability"

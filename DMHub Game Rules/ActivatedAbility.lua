@@ -100,6 +100,7 @@ end
 --- @field invokerActionResourceId? string Action resource of the invoking ability, on an invoked clone.
 --- @field invokerCanCriticalHit? boolean If true, this free invoked clone's power roll can be its invoker's Critical Hit. Only Critical Hit reads it; the clone still is not a main action for other rules.
 --- @field baseActionResourceId? string The strike's own action resource, saved when an augment (e.g. Make Free Strike) replaces actionResourceId with its own cost.
+--- @field partOfActionResourceId? string The striker's own action this ability is made inside (a maneuver for Psi Blade's free strike), set on invoked clones the same creature casts and on augment-rebuilt abilities. Nil when it is no action of the striker's (an ally's granted free strike). Only Critical Hit reads it.
 --- @field rangeUsesInvoker? boolean If true, an invoked clone measures range from the invoker.
 --- @field disableSquadCoordination? boolean If true, an invoked clone does not coordinate with the minion squad.
 --- @field promptOverride? string Prompt text shown instead of the default when an invoked clone targets.
@@ -1771,7 +1772,9 @@ function ActivatedAbility:TargetPassesFilter(casterToken, targetToken, symbols, 
         end
     end
 
-    if self.targetType == "all" and sightToken.floorIndex == targetToken.floorIndex and sightToken:GetLineOfSight(targetToken, casterToken.properties:GetPierceWalls()) <= 0 then
+    --Seismic Step / Seismic Sense: no line of effect needed to a target on the ground.
+    if self.targetType == "all" and sightToken.floorIndex == targetToken.floorIndex and sightToken:GetLineOfSight(targetToken, casterToken.properties:GetPierceWalls()) <= 0
+        and not RuleUtils.IgnoresLineOfEffectTo(casterToken, targetToken) then
         --A sight-blocking object (a boulder, a solid block) hides its own square, so the engine reports no
         --sight to it. It still counts as reached if the line to one of its squares is stopped only at that
         --square's own edge (within 1 tile of its centre), not by something further out such as a wall.
@@ -2941,6 +2944,9 @@ function ActivatedAbility:ConsumeResources(casterToken, options)
                     tok.properties:SpendMovementInFeet(cost.moveCost)
                 end
 
+                --freeAction: the ability was taken as a free action (e.g. a free triggered
+                --action), so its action resource is not spent; other costs still are.
+                local skipResource = cond(options.freeAction, self:ActionResource(), nil)
                 for i,entry in ipairs(cost.details) do
                     for _,payment in ipairs(entry.paymentOptions) do
                         local resourceid = payment.resourceid
@@ -2952,7 +2958,7 @@ function ActivatedAbility:ConsumeResources(casterToken, options)
                             end
                         end
 
-                        if refreshType ~= nil then
+                        if refreshType ~= nil and resourceid ~= skipResource then
                             local payerid = entry.payerTokenId
                             if payerid ~= nil and payerid ~= tok.charid then
                                 --Only the caster's pass records it, so the payer is charged once.
@@ -6748,9 +6754,9 @@ function ActivatedAbilityForcedMovementBehavior:Cast(ability, casterToken, targe
 			end
 		end
 
-		-- Stability
+		-- Stability. An ally chooses not to resist, so its stability is ignored.
 		local stability = target.properties:Stability()
-		if stability ~= 0 and casterToken.properties:CalculateNamedCustomAttribute("Ignore Stability") > 0 then
+		if stability ~= 0 and (casterToken:IsFriend(target) or casterToken.properties:CalculateNamedCustomAttribute("Ignore Stability") > 0) then
 			stability = 0
 			adjustments[#adjustments+1] = "Ignoring Stability"
 		end

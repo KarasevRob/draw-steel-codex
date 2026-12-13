@@ -4716,6 +4716,31 @@ creature.RegisterSymbol {
     }
 }
 
+--For "while no enemy has line of effect to them" rules (Banded Predator's hide).
+--Named without "has", a reserved GoblinScript operator (see the NOTE above).
+creature.RegisterSymbol {
+    symbol = "inenemylineofeffect",
+    lookup = function(c)
+        local token = dmhub.LookupToken(c)
+        if token == nil or not token.valid then
+            return false
+        end
+        for _,enemyTok in ipairs(c:GetRelevantEnemyTokens()) do
+            if RuleUtils.HasLineOfEffect(enemyTok, token) then
+                return true
+            end
+        end
+        return false
+    end,
+    help = {
+        name = "In Enemy Line Of Effect",
+        type = "boolean",
+        desc = "True if at least one living enemy has line of effect to this creature (in combat, only enemies in the initiative queue count). Measured fresh each time.",
+        seealso = {"CanHideHere", "Has Line Of Effect To"},
+        examples = {"CanHideHere and not InEnemyLineOfEffect"},
+    }
+}
+
 creature.RegisterSymbol {
     symbol = "automaticruleadjudication",
     lookup = function(c)
@@ -4727,6 +4752,23 @@ creature.RegisterSymbol {
         desc = "True when the game's Automatic Rule Adjudication setting is on (always on in Encounter of the Week). Content uses it to decide a rules question automatically instead of prompting the player.",
         seealso = {"CanHideHere"},
         examples = {"AutomaticRuleAdjudication and CanHideHere"},
+    }
+}
+
+--Reads the game setting itself, not StrictActionEconomyEnforced(), which is false on the
+--Director's client: a modifier filter must give the same answer on every client, or a
+--trigger dispatched from the Director's machine would never fire.
+creature.RegisterSymbol {
+    symbol = "strictactioneconomy",
+    lookup = function(c)
+        return dmhub.GetSettingValue("strict:resources") == true
+    end,
+    help = {
+        name = "StrictActionEconomy",
+        type = "boolean",
+        desc = "True when the game's Strictly Enforce Action Economy and Resource Costs setting is on (always on in Encounter of the Week). Under it, players cannot use triggers by hand, so content can switch on automatic triggers that would otherwise prompt too often.",
+        seealso = {"AutomaticRuleAdjudication"},
+        examples = {"StrictActionEconomy"},
     }
 }
 
@@ -10058,8 +10100,8 @@ function creature:GetMovementRestrictionFilter(token)
         local typeInfo = CharacterModifier.TypeInfo[modContext.mod.behavior] or {}
         if typeInfo.MoveToLocPermitted ~= nil then
             calculation = calculation or {}
-            calculation[#calculation+1] = function(loc)
-                if not typeInfo.MoveToLocPermitted(modContext.mod, modContext, self, startLoc, loc) then
+            calculation[#calculation+1] = function(loc, fromLoc, flags)
+                if not typeInfo.MoveToLocPermitted(modContext.mod, modContext, self, startLoc, loc, fromLoc, flags) then
                     return false
                 end
 
@@ -10072,9 +10114,9 @@ function creature:GetMovementRestrictionFilter(token)
         return nil
     end
 
-    return function(loc)
+    return function(loc, fromLoc, flags)
         for _,calc in ipairs(calculation) do
-            if not calc(loc) then
+            if not calc(loc, fromLoc, flags) then
                 return false
             end
         end
@@ -10098,10 +10140,17 @@ local function MovementRestrictionCalculation(self)
     return calculation
 end
 
-function creature:MoveToLocPermitted(loc)
+--- The engine's pathfinder asks this on every step: loc is the square being entered,
+--- fromLoc the square being left and flags its move flags (flags.shifting). Other
+--- callers pass only loc.
+--- @param loc Loc
+--- @param fromLoc? Loc
+--- @param flags? table
+--- @return boolean
+function creature:MoveToLocPermitted(loc, fromLoc, flags)
     local calculation = MovementRestrictionCalculation(self)
     if calculation then
-        return calculation(loc)
+        return calculation(loc, fromLoc, flags)
     end
 
     return true

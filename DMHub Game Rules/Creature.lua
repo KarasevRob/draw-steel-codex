@@ -7913,11 +7913,65 @@ function creature:GetUnboundedResourceQuantity(resourceid)
 	return 0
 end
 
+--Conditions that end the moment their creature teleports.
+local g_conditionsEndedByTeleport = {
+    "2989a051-204f-442e-967d-edafc2dd5e43", --Restrained
+    "70504ebe-3899-41d3-9f60-74b52ce35e39", --Grabbed
+}
+
+--- End Restrained and Grabbed on a creature that is teleporting, right away.
+--- The conditions' own "teleport" triggers do the same, but triggers wait until
+--- every active cast completes, so an ability that teleports a creature and then
+--- moves it (Heart of the Beast's shift) found it still restrained (N3HC9WCA).
+--- Covers a condition inflicted directly and one carried by an ongoing effect.
+function creature:EndConditionsEndedByTeleport()
+    local inflicted = self:try_get("inflictedConditions")
+    local ongoingEffectsTable = dmhub.GetTable("characterOngoingEffects") or {}
+
+    local condids = {}
+    local effectSeqs = {}
+    for _,condid in ipairs(g_conditionsEndedByTeleport) do
+        if inflicted ~= nil and inflicted[condid] ~= nil then
+            condids[#condids+1] = condid
+        end
+    end
+    for _,effect in ipairs(self:ActiveOngoingEffects(true)) do
+        local effectInfo = ongoingEffectsTable[effect.ongoingEffectid]
+        local effectCondition = effectInfo ~= nil and effectInfo:try_get("condition", "none") or "none"
+        if table.contains(g_conditionsEndedByTeleport, effectCondition) then
+            effectSeqs[#effectSeqs+1] = effect.seq
+        end
+    end
+
+    if #condids == 0 and #effectSeqs == 0 then
+        return
+    end
+
+    local token = dmhub.LookupToken(self)
+    if token == nil then
+        return
+    end
+
+    token:ModifyProperties{
+        description = "Teleport ends conditions",
+        execute = function()
+            for _,condid in ipairs(condids) do
+                self:InflictCondition(condid, {purge = true})
+            end
+            for _,seq in ipairs(effectSeqs) do
+                self:RemoveOngoingEffectBySeq(seq)
+            end
+        end,
+    }
+end
+
 --called by dmhub when a creature teleports.
 function creature:OnTeleport(path)
 	if self:try_get("_tmp_suppressTeleportEvent") then
 		return
 	end
+
+    self:EndConditionsEndedByTeleport()
 
     if path ~= nil and path.origin ~= nil then
         self:RecordTeleportOrigin(path.origin)
@@ -11153,7 +11207,14 @@ creature.lookupSymbols = {
 	end,
 
 	movementtype = function(c)
-		return c.currentMoveType
+		--Walk vs swim comes from where the creature stands, not the stored value.
+		--Other stored types are returned as is: CurrentMoveType reads speeds for
+		--them, and speed modifiers may test Movement Type (Earth Sink) -- a loop.
+		local stored = c.currentMoveType
+		if stored == "walk" or stored == "swim" then
+			return c:CurrentMoveType()
+		end
+		return stored
 	end,
 
 	inventoryweight = function(c)
@@ -13784,6 +13845,42 @@ function creature:TurnClaimResolving()
         end
     end
     return nil
+end
+
+--Which ability started this creature's turn this round, when one did (Hesitation
+--Is Weakness and other "Manipulate Combat Order: Begin Turn" casts). Lets a turn
+--claim refuse a turn that the same ability started. Set by RecordTurnClaim.
+--- @type false|{combat: string|nil, round: number, ability: string}
+creature.turnClaim = false
+
+--Records that `abilityName` started this creature's current turn. Call inside
+--ModifyProperties.
+--- @param abilityName string
+function creature:RecordTurnClaim(abilityName)
+    local q = dmhub.initiativeQueue
+    if q == nil or q.hidden then
+        return
+    end
+    self.turnClaim = {
+        combat = q:try_get("guid"),
+        round = q.round,
+        ability = string.lower(abilityName),
+    }
+end
+
+--The lower-cased name of the ability that started this creature's turn in the
+--current round of the current combat, or nil.
+--- @return string|nil
+function creature:TurnClaimedBy()
+    local claim = self.turnClaim
+    local q = dmhub.initiativeQueue
+    if not claim or q == nil or q.hidden then
+        return nil
+    end
+    if claim.combat ~= q:try_get("guid") or claim.round ~= q.round then
+        return nil
+    end
+    return claim.ability
 end
 
 --How long a trigger prompt stays available before it ages out. This is a

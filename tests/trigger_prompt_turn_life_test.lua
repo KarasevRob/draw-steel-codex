@@ -41,6 +41,11 @@ local function Queue(guid)
     function q:Pass() self.currentTurn = false end
     function q:Cancel() self.currentTurn = false; self.turnNumber = self.turnNumber - 1 end
     function q:NextTurn(id) self.passed = id; self:Pass(); return false end
+    --no entry holds an out-of-order (Set Priority) turn in these tests.
+    function q:HasPriority(id)
+        local ids = self:try_get("priorityids")
+        return ids ~= nil and id ~= nil and ids[id] == true
+    end
     return q
 end
 local queue = Queue("combat-1")
@@ -172,6 +177,37 @@ check(watch() == nil, "monster prompt alive while choosing")
 queue:Start("bob")
 check(watch() == 6, "monster prompt gets 6s once another turn starts")
 
+--promptEndsWithTurn (Subtle Relocation): ends with the turn that raised it.
+Reset()
+queue:Start("tjarra")
+watch = TA.PromptTurnWatch(shadow, false, nil, true)
+check(watch() == nil, "ends-with-turn prompt alive in its own turn")
+queue:Pass()
+left, reason = watch()
+check(left == 0 and reason == "the turn after it ended", "ends-with-turn prompt ends when that turn ends")
+
+Reset()
+queue:Start("tjarra")
+watch = TA.PromptTurnWatch(shadow, false, nil, true)
+queue:Start("bob")
+check(watch() == 0, "ends-with-turn prompt ends when a claim replaces its turn")
+
+Reset()
+watch = TA.PromptTurnWatch(shadow, false, nil, true)
+check(watch() == nil, "ends-with-turn prompt raised between turns stays while choosing")
+queue:Start("orcs")
+check(watch() == nil, "and through the turn that starts next")
+queue:Pass()
+check(watch() == 0, "and ends with it")
+
+Reset()
+queue:Start("tjarra")
+watch = TA.PromptTurnWatch(orc, false, nil, true)
+check(watch() == nil, "ends-with-turn monster prompt alive in its own turn")
+queue:Start("bob")
+left, reason = watch()
+check(left == 0 and reason == "turn changed", "ends-with-turn monster prompt gets no grace")
+
 -- Turn claims (Hesitation is Weakness) --------------------------------------
 
 local function Ability(fields)
@@ -269,6 +305,8 @@ local hud = {
 }
 stub("GameHud", hud)
 stub("ActivatedAbility", {CountActiveCasts = function() return 0 end})
+--no minion deaths are owed when these turns end.
+stub("TokenHud", {ChooseOwedMinionDeathsAtTurnEnd = function() return 0 end})
 stub("DrawSteelActionBar", nil)
 --the turn advance clears lapsed effects; nothing has lapsed here.
 stub("creature", {ClearLapsedEffectsOnAllTokens = noop})
@@ -282,7 +320,9 @@ assert(load("local g_betweenTurnHandlers = {}\nlocal g_betweenTurnTransitionInPr
 
 local ids = {}
 for id,_ in pairs(registered) do ids[#ids+1] = id end
-check(#ids == 1 and ids[1] == "End Turn Casts", "End Turn Casts is the only hold on a turn ending")
+table.sort(ids)
+check(#ids == 2 and ids[1] == "End Turn Casts" and ids[2] == "End Turn Minion Deaths",
+    "End Turn Casts and End Turn Minion Deaths are the only holds on a turn ending")
 hud.TestHandlers(registered)
 
 local function runTransition(setup)

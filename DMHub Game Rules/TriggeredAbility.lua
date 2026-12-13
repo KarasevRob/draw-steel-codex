@@ -15,6 +15,7 @@ local mod = dmhub.GetModLoading()
 --- @field characterConditionRequired? string Condition id the subject must have for the trigger to fire ("none"/nil for no requirement); read with try_get.
 --- @field whenActive? string "always" (default) or "combat": when the trigger can fire; read with try_get.
 --- @field allowDuplicateTriggers? boolean If true, repeated prompts from this trigger are not deduplicated; read with try_get.
+--- @field promptEndsWithTurn? boolean If true, an unanswered prompt ends when the turn it was raised in ends, instead of lasting through the next turn (TriggeredAbility.PromptTurnWatch); read with try_get.
 --- @field abilityType? string Legacy ability type id from ActivatedAbility.StandardArgs ("none").
 TriggeredAbility = RegisterGameType("TriggeredAbility", "ActivatedAbility")
 
@@ -1098,19 +1099,26 @@ end
 --- A turn claim ends as soon as someone else starts a turn: accepted later it
 --- would take over a turn already under way.
 --- Everything else ends 6s after another turn starts.
+--- A trigger with promptEndsWithTurn (Subtle Relocation, which can prompt every
+--- turn) ends as soon as the turn it was raised in ends, with no grace.
 --- @param token CharacterToken
 --- @param claimsTurn boolean
 --- @param endedTurnToken CharacterToken|nil For a turn claim, the creature whose turn ended.
+--- @param endsWithTurn boolean|nil The trigger's promptEndsWithTurn.
 --- @return fun(): number|nil, string|nil
-function TriggeredAbility.PromptTurnWatch(token, claimsTurn, endedTurnToken)
+function TriggeredAbility.PromptTurnWatch(token, claimsTurn, endedTurnToken, endsWithTurn)
     local raisedKey, raisedQueue = CurrentTurnKey()
 
     if raisedQueue == nil or not IsHeroSide(token, raisedQueue) then
         local turnid = token.properties:GetResourceRefreshId("turn")
+        local grace, reason = PROMPT_TURN_GRACE_SECONDS, "turn changed; 6s grace elapsed"
+        if endsWithTurn then
+            grace, reason = 0, "turn changed"
+        end
         return function()
             if token.properties:GetResourceRefreshId("turn") ~= turnid
                 and (dmhub.initiativeQueue == nil or not dmhub.initiativeQueue:ChoosingTurn()) then
-                return PROMPT_TURN_GRACE_SECONDS, "turn changed; 6s grace elapsed"
+                return grace, reason
             end
             return nil
         end
@@ -1127,6 +1135,13 @@ function TriggeredAbility.PromptTurnWatch(token, claimsTurn, endedTurnToken)
     ---@type string|nil
     local nextKey = nil
     local nextNumber = 0
+
+    --Ending with the turn it was raised in: watch that turn as if it were the next
+    --one. Raised between turns (no key yet), the turn that starts next counts.
+    if endsWithTurn and type(raisedKey) == "string" then
+        nextKey = raisedKey
+        nextNumber = raisedQueue.turnNumber
+    end
 
     return function()
         local key, q = CurrentTurnKey()
@@ -1374,12 +1389,14 @@ end
 --- @class TriggeredAbilityTriggerOptions
 --- @field complete nil|function
 --- @field debugLog nil|table Receives {name, success, reason} records when set.
---- @field remoteExecution nil|{targets: table, dismiss: boolean, alreadyPaid: boolean, aiActivityId: string|false|nil, aiReactionId: string|false|nil} An accepted trigger shipped to this client to execute.
+--- @field remoteExecution nil|{targets: table, dismiss: boolean, alreadyPaid: boolean, freeTriggeredAction: boolean|nil, aiActivityId: string|false|nil, aiReactionId: string|false|nil} An accepted trigger shipped to this client to execute.
 --- @field aiActivityId nil|string
 --- @field aiReactionId nil|string
 --- @field aiReactionForceComplete nil|boolean Completion writes the marker even when this client cannot see it (a mandatory trigger's marker; see Trigger).
 --- @field aiReactionAbility nil|string The ability name a force-completed marker records.
 --- @field alreadyPaid nil|boolean
+--- @field holdDurationEffects nil|boolean A power roll trigger's "trigger before" ability: its Ability Duration Effects last until the roll it answers has resolved, not just until it finishes.
+--- @field freeTriggeredAction nil|boolean Set by Trigger when the prompt was taken as a free triggered action: the cast does not spend the triggered action.
 --- @field triggerDispatched nil|boolean Set by Trigger once a cast is started or scheduled; that cast answers complete.
 --- @field triggerPrompting nil|boolean Set by Trigger while a prompt is open; the prompt's end answers complete.
 --- @field promptId nil|string Set with triggerPrompting: the id of the prompt in the caster's available triggers.
@@ -1499,6 +1516,7 @@ function TriggeredAbility:TriggerUnguarded(characterModifier, creature, symbols,
 			dismiss = remoteExecution.dismiss,
 			argOptions = {
 				alreadyPaid = remoteExecution.alreadyPaid,
+				freeTriggeredAction = remoteExecution.freeTriggeredAction,
 				aiActivityId = remoteExecution.aiActivityId,
 				aiReactionId = remoteExecution.aiReactionId,
 			},
@@ -1661,6 +1679,19 @@ function TriggeredAbility:TriggerUnguarded(characterModifier, creature, symbols,
 
                 return
             end
+        end
+
+        --A turn claim can't follow a turn the same ability started: one Shadow's
+        --Hesitation Is Weakness turn can't be followed by another's.
+        if self:ClaimsTurnAtTurnEnd() and subjectToken.properties:TurnClaimedBy() == string.lower(self.name) then
+            if argOptions.debugLog then
+                argOptions.debugLog[#argOptions.debugLog+1] = {
+                    name = self.name,
+                    success = false,
+                    reason = "Subject's turn was started by this ability",
+                }
+            end
+            return
         end
     end
 
@@ -2259,7 +2290,8 @@ function TriggeredAbility:TriggerUnguarded(characterModifier, creature, symbols,
             trigger = triggers[guid]
 
             local claimsTurn = self:ClaimsTurnAtTurnEnd()
-            local turnWatch = TriggeredAbility.PromptTurnWatch(casterToken, claimsTurn, subjectToken)
+            local turnWatch = TriggeredAbility.PromptTurnWatch(casterToken, claimsTurn, subjectToken,
+                self:try_get("promptEndsWithTurn", false))
 
 			local sustain = true
 			local gameupdate = dmhub.ngameupdate
@@ -2454,6 +2486,11 @@ function TriggeredAbility:TriggerUnguarded(characterModifier, creature, symbols,
 			end
 
 			local accepted = trigger ~= nil and trigger.triggered
+			--A triggered action made free by a Modify Trigger "Free Triggered Action"
+			--mode (MCDMModifyTriggers sets free on the prompt) spends no triggered action.
+			if accepted and trigger.free and self:ActionResource() == CharacterResource.triggerResourceId then
+				argOptions.freeTriggeredAction = true
+			end
 			--Before the cast, which pays upfront: a claim that comes too late costs nothing.
 			if accepted and claimsTurn then
 				if not TriggeredAbility.WaitToClaimTurn(turnWatch) then
@@ -2532,6 +2569,7 @@ function TriggeredAbility:TriggerUnguarded(characterModifier, creature, symbols,
 					self:SendTriggerCastToController(controllerid, {
 						dismiss = isDismiss,
 						alreadyPaid = argOptions.alreadyPaid,
+						freeTriggeredAction = argOptions.freeTriggeredAction,
 						casterToken = casterToken,
 						symbols = symbols,
 						targets = targets,
@@ -2632,10 +2670,12 @@ function TriggeredAbility:ExecuteTriggerCast(args)
 	--DispatchEventOnOthers installs subject = the actor for every other token.
 	--Skipped on dismiss (the reaction was declined, not used).
 	--Gate on the normal trigger resource so free triggered actions don't count.
-	if not isDismissExec and self:ActionResource() == CharacterResource.triggerResourceId then
+	if not isDismissExec and self:ActionResource() == CharacterResource.triggerResourceId and not argOptions.freeTriggeredAction then
 		casterToken.properties:DispatchEvent("usetriggeredaction", {usedability = self, cast = symbols and symbols.cast, partofanotherability = false, outerability = ActivatedAbility.NoOuterAbility()})
 	end
-	local options = { symbols = symbols, alreadyPaid = argOptions.alreadyPaid, dismiss = isDismissExec, modContext = args.modContext }
+	local options = { symbols = symbols, alreadyPaid = argOptions.alreadyPaid, dismiss = isDismissExec, modContext = args.modContext, holdDurationEffects = argOptions.holdDurationEffects == true }
+	--Taken as a free triggered action: pay every other cost, but not the triggered action.
+	local freeAction = argOptions.freeTriggeredAction == true
 	local needCoroutine = self:CastInstantPortion(casterToken, targets, options)
 	if not needCoroutine then
 		--an all-instant trigger never reaches Cast or FinishCast; its observers still hear of it.
@@ -2648,6 +2688,7 @@ function TriggeredAbility:ExecuteTriggerCast(args)
 			self:ConsumeResources(casterToken, {
 				costOverride = options.costOverride,
 				mode = options.symbols and options.symbols.mode,
+				freeAction = freeAction,
 			})
 		end
 
@@ -2680,6 +2721,7 @@ function TriggeredAbility:ExecuteTriggerCast(args)
 			self:ConsumeResources(casterToken, {
 				costOverride = options.costOverride,
 				mode = options.symbols and options.symbols.mode,
+				freeAction = freeAction,
 			})
 		end
 		argOptions.alreadyPaid = true
@@ -2782,6 +2824,7 @@ function TriggeredAbility:SendTriggerCastToController(controllerid, args)
 		targets = serializedTargets,
 		dismiss = args.dismiss == true,
 		alreadyPaid = args.alreadyPaid == true,
+		freeTriggeredAction = args.freeTriggeredAction == true,
 		aiActivityId = args.aiActivityId or false,
 		aiReactionId = args.aiReactionId or false,
 	}
@@ -2897,6 +2940,7 @@ function TriggeredAbilityRemoteExecution:Invoke()
 			targets = targets,
 			dismiss = self:try_get("dismiss", false),
 			alreadyPaid = self:try_get("alreadyPaid", false),
+			freeTriggeredAction = self:try_get("freeTriggeredAction", false),
 			aiActivityId = self:try_get("aiActivityId", false),
 			aiReactionId = self:try_get("aiReactionId", false),
 		},
@@ -3080,6 +3124,7 @@ function TriggeredAbility.ActivateOrphanedTrigger(casterToken, triggerid)
 				targets = targets,
 				dismiss = false,
 				alreadyPaid = false,
+				freeTriggeredAction = record.free and ability:ActionResource() == CharacterResource.triggerResourceId,
 				aiActivityId = aiReactionOptions.aiActivityId,
 				aiReactionId = aiReactionOptions.aiReactionId,
 			},
@@ -3124,6 +3169,7 @@ function TriggeredAbility:TriggerCo(targets, characterModifier, casterToken, cre
 		--the modifier's context (its ongoing effect, if any), for behaviors
 		--that act for whoever applied the effect.
 		modContext = modContext,
+		holdDurationEffects = argOptions.holdDurationEffects == true,
         OnFinishCastHandlers = {
             function()
                 if argOptions.complete then
