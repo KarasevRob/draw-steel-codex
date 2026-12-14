@@ -242,7 +242,8 @@ audio.SoundEvent{
     name = "Notify.HeroicResource_Gain",
     mixgroup = "ui",
     sounds = {"Notify_HeroicResource_Gain_v1_01.wav"},
-    volume = 0.5,
+    volume = 0.3,
+    ignoreDuplicates = 0.2, 
 
     --example of custom 'play' function. It can be used to customize the sound
     --dynamically. If you gain multiple resources at once the sound will play
@@ -259,7 +260,7 @@ audio.SoundEvent{
     name = "Notify.Trigger",
     mixgroup = "ui",
     sounds = {"Notify_Trigger_v1_01.wav"},
-    volume = 0.7,
+    volume = 0.5,
     ignoreDuplicates = 0.2, --ignore duplicates for 0.2 seconds
 }
 
@@ -279,7 +280,7 @@ audio.SoundEvent{
     name = "Notify.TriggerUse",
     mixgroup = "ui",
     sounds = {"Notify_TriggerUse_v1_01.wav"},
-    volume = 0.5,
+    volume = 0.1,
     ignoreDuplicates = 0.2, --ignore duplicates for 0.2 seconds
 }
 
@@ -396,7 +397,7 @@ audio.SoundEvent{
     name = "Condition.Slowed",
     mixgroup = "ui",
     sounds = {"status/Notify_Status_Slowed_Start_v1_01.wav"},
-    volume = 0.4,
+    volume = 0.3,
     pitchRand = 0.2,
     ignoreDuplicates = 0.02,
     delay = 0.5,
@@ -406,7 +407,7 @@ audio.SoundEvent{
     name = "Condition.Prone",
     mixgroup = "ui",
     sounds = {"status/Notify_Status_Start_Prone_v1_01.wav"},
-    volume = 0.4,
+    volume = 0.3,
     pitchRand = 0.2,
     ignoreDuplicates = 0.02,
     delay = 0.5,
@@ -416,7 +417,7 @@ audio.SoundEvent{
     name = "Condition.Bleeding",
     mixgroup = "ui",
     sounds = {"status/Notify_Status_Start_Bleed_v1_01.wav"},
-    volume = 0.4,
+    volume = 0.3,
     pitchRand = 0.2,
     ignoreDuplicates = 0.02,
     delay = 0.5,
@@ -426,7 +427,7 @@ audio.SoundEvent{
     name = "Condition.Frightened",
     mixgroup = "ui",
     sounds = {"status/Notify_Status_Start_Frightened_v1_01.wav"},
-    volume = 0.2,
+    volume = 0.1,
     pitchRand = 0.2,
     ignoreDuplicates = 0.02,
     delay = 0.5,
@@ -466,7 +467,7 @@ audio.SoundEvent{
     name = "Condition.Restrained",
     mixgroup = "ui",
     sounds = {"status/Notify_Cond_Start_Restrained_v1_01.wav"},
-    volume = 0.3,
+    volume = 0.2,
     pitchRand = 0.05,
     ignoreDuplicates = 0.02,
     delay = 0.5,
@@ -887,7 +888,8 @@ audio.SoundEvent{
     name = "Attack.Shove",
     mixgroup = "gameplay",
     sounds = {"Atk_Shove_v1_01.wav"},
-    volume = 1.0,
+    volume = 0.25,
+    pitchRand = 0.2,
 }
 
 --Implemented: plays when a creature *takes damage* from any source/reason. (Should review if this is best)
